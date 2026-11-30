@@ -4,11 +4,7 @@ This is a personal fork of [bytesbay/pi-gpui](https://github.com/bytesbay/pi-gpu
 
 A native GUI for the [pi](https://github.com/earendil-works/pi) coding agent, written in Rust with [GPUI](https://www.gpui.rs), the UI framework behind Zed. No Electron, no webview. It runs the pi you already have over RPC, with the same models, extensions, skills and sessions you use in the terminal. For Windows, macOS and Linux.
 
-The app is 16 MB, its window is up in about 0.4 s, and it uses about 75 MB of memory at idle. Electron clients for pi take 0.5 to 1.1 s and 190 to 430 MB. Measured on an M1 Pro with no projects open, counting each app's own processes ([method and script](docs/BENCHMARKS.md)).
-
 [![MIT](https://img.shields.io/badge/license-MIT-111)](LICENSE)
-
-[Download](https://github.com/bytesbay/pi-gpui/releases/latest) · [中文](docs/README.zh-CN.md)
 
 ## Fork changes
 
