@@ -1447,7 +1447,7 @@ impl FilesPanel {
             .into_any_element(),
         );
         if !is_root {
-            let relative = self.relative_path(&menu.path);
+            let relative = self.relative_path(&menu.path).replace('\\', "/");
             items.push(
                 item(
                     "file-menu-copy-relative",
