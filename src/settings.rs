@@ -62,6 +62,10 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // Model for commit messages as "provider/id" (see `pi --list-models`).
   // An empty string uses pi's default model.
   "commit_message_model": "qwen-token-plan-individual/deepseek-v4.1-flash-1017",
+
+  // Keep the side panels at their current width: they can be opened and
+  // closed, but not dragged wider or narrower.
+  "pin_panel_sizes": false,
 }
 "#;
 
@@ -76,6 +80,8 @@ pub struct Settings {
     pub commit_message_instructions: SharedString,
     /// `None` lets pi pick its default model.
     pub commit_message_model: Option<SharedString>,
+    /// Side panels keep their width; they only open and close.
+    pub pin_panel_sizes: bool,
     /// Plugin settings: top-level `"<plugin id>.<key>"` values, checked
     /// against each plugin's declarations where they are used.
     pub plugin_values: serde_json::Map<String, Value>,
@@ -92,6 +98,7 @@ impl Default for Settings {
             buffer_font_size: 12.,
             commit_message_instructions: DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS.into(),
             commit_message_model: Some(DEFAULT_COMMIT_MESSAGE_MODEL.into()),
+            pin_panel_sizes: false,
             plugin_values: serde_json::Map::new(),
         }
     }
@@ -149,6 +156,7 @@ impl Settings {
                 Some(model) => Some(SharedString::from(model.to_string())),
                 None => defaults.commit_message_model,
             },
+            pin_panel_sizes: value["pin_panel_sizes"].as_bool().unwrap_or(false),
             plugin_values: value
                 .as_object()
                 .into_iter()

@@ -9,6 +9,8 @@ use std::process::Command;
 use std::time::Duration;
 
 use futures::channel::mpsc;
+use gpui::SharedString;
+use serde_json::Value;
 
 use crate::jsonl::{JsonlMessage, JsonlProcess};
 use crate::process::run_with_timeout;
@@ -32,6 +34,35 @@ the commit message only, as plain text.";
 /// Tool-call markup that models print as text when they reach for a tool
 /// they do not have.
 const TOOL_CALL_MARKERS: [&str; 4] = ["DSML", "<tool_call>", "<function_calls>", "<invoke "];
+
+/// One model pi can use, as `get_available_models` reports it.
+#[derive(Clone, PartialEq)]
+pub struct ModelInfo {
+    pub provider: SharedString,
+    pub id: SharedString,
+    pub name: SharedString,
+    pub context_window: Option<u64>,
+}
+
+impl ModelInfo {
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let provider = value["provider"].as_str()?;
+        let id = value["id"].as_str()?;
+        Some(Self {
+            provider: SharedString::from(provider.to_string()),
+            id: SharedString::from(id.to_string()),
+            name: SharedString::from(value["name"].as_str().unwrap_or(id).to_string()),
+            context_window: value["contextWindow"].as_u64(),
+        })
+    }
+
+    pub fn matches(&self, query: &str) -> bool {
+        let haystack = format!("{} {} {}", self.name, self.id, self.provider).to_lowercase();
+        query
+            .split_whitespace()
+            .all(|token| haystack.contains(&token.to_lowercase()))
+    }
+}
 
 /// Field order makes the derived ordering compare major, then minor, then patch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -463,6 +494,56 @@ pub async fn rename_session(
             break;
         }
     }
+    result
+}
+
+/// The models pi can use, from a short-lived `--no-session` RPC process: no
+/// session file is written and only `get_available_models` is asked. Grouped
+/// by provider, keeping pi's order inside each group.
+pub async fn available_models(installation: Installation) -> Result<Vec<ModelInfo>, String> {
+    use futures::StreamExt as _;
+    let mut command = Command::new(&installation.executable);
+    command
+        .args(["--mode", "rpc", "--no-session"])
+        .env("PATH", path_with_executable_dir(&installation.executable));
+    let (process, mut receiver) =
+        JsonlProcess::spawn(&mut command).map_err(|error| error.to_string())?;
+    process.send(serde_json::json!({ "id": "models", "type": "get_available_models" }))?;
+    let mut result = Err("pi exited before listing models".to_string());
+    while let Some(message) = receiver.next().await {
+        match message {
+            JsonlMessage::Record(record)
+                if record["type"] == "response" && record["id"] == "models" =>
+            {
+                result = match record["success"].as_bool() {
+                    Some(true) => {
+                        let mut models: Vec<ModelInfo> = record["data"]["models"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(ModelInfo::from_value)
+                            .collect();
+                        models.sort_by(|left, right| left.provider.cmp(&right.provider));
+                        Ok(models)
+                    }
+                    _ => Err(record["error"]
+                        .as_str()
+                        .unwrap_or("could not list models")
+                        .to_string()),
+                };
+                break;
+            }
+            JsonlMessage::Exited { stderr_tail, .. } => {
+                if !stderr_tail.trim().is_empty() {
+                    result = Err(stderr_tail.trim().to_string());
+                }
+                return result;
+            }
+            _ => {}
+        }
+    }
+    // Closing stdin ends pi; there is no session file to wait for.
+    drop(process);
     result
 }
 

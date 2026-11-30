@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use crate::attachments::{self, Picture};
 use crate::jsonl::{JsonlMessage, JsonlProcess};
 use crate::markdown::{self, Node};
-use crate::pi::{self, Installation};
+use crate::pi::{self, Installation, ModelInfo};
 use crate::plugins::{self, CommandContext, PluginEvent, PluginRegistry};
 use crate::selectable::{SelectableText, TextSelection};
 use crate::sessions;
@@ -202,34 +202,6 @@ impl Global for DetailsExpanded {}
 fn details_expanded(cx: &App) -> bool {
     cx.try_global::<DetailsExpanded>()
         .is_some_and(|details| details.expanded)
-}
-
-#[derive(Clone, PartialEq)]
-struct ModelInfo {
-    provider: SharedString,
-    id: SharedString,
-    name: SharedString,
-    context_window: Option<u64>,
-}
-
-impl ModelInfo {
-    fn from_value(value: &Value) -> Option<Self> {
-        let provider = value["provider"].as_str()?;
-        let id = value["id"].as_str()?;
-        Some(Self {
-            provider: SharedString::from(provider.to_string()),
-            id: SharedString::from(id.to_string()),
-            name: SharedString::from(value["name"].as_str().unwrap_or(id).to_string()),
-            context_window: value["contextWindow"].as_u64(),
-        })
-    }
-
-    fn matches(&self, query: &str) -> bool {
-        let haystack = format!("{} {} {}", self.name, self.id, self.provider).to_lowercase();
-        query
-            .split_whitespace()
-            .all(|token| haystack.contains(&token.to_lowercase()))
-    }
 }
 
 struct ModelPicker {

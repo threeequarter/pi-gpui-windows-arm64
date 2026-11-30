@@ -188,6 +188,8 @@ enum UpdatePopover {
 struct SettingsPage {
     /// Text and number fields of plugin settings, by settings.json key.
     plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
+    /// The commit model dropdown is open.
+    model_menu_open: bool,
 }
 
 struct OpenChat {
@@ -325,6 +327,10 @@ pub struct HubView {
     command_held: bool,
     /// The Settings page replaces the main area while open.
     settings_page: Option<SettingsPage>,
+    /// Models pi can use, for the commit model picker; `None` until loaded.
+    commit_models: Option<Vec<pi::ModelInfo>>,
+    commit_models_error: Option<String>,
+    commit_models_loading: bool,
     docks: Docks,
     diff_panel: Entity<DiffPanel>,
     files_panel: Entity<FilesPanel>,
@@ -494,6 +500,9 @@ impl HubView {
             renaming_sessions: HashSet::new(),
             command_held: false,
             settings_page: None,
+            commit_models: None,
+            commit_models_error: None,
+            commit_models_loading: false,
             docks,
             diff_panel,
             files_panel,
@@ -1742,6 +1751,7 @@ impl HubView {
         }
         let active = dock.active?;
         let colors = cx.theme().colors.clone();
+        let pinned = Settings::get(cx).pin_panel_sizes;
         let content = match active {
             PanelKind::Sessions => self.render_sessions_panel(cx),
             PanelKind::Files => AnyView::from(self.files_panel.clone())
@@ -1793,7 +1803,7 @@ impl HubView {
                     DockSide::Right => this.border_l_1(),
                 })
                 .child(body)
-                .child(handle)
+                .when(!pinned, |this| this.child(handle))
                 .into_any_element(),
         )
     }
@@ -3327,14 +3337,45 @@ impl HubView {
     }
 
     fn open_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
-        if self.settings_page.is_none() {
-            self.settings_page = Some(SettingsPage {
-                plugin_fields: Default::default(),
-            });
-            self.ensure_plugin_fields(cx);
+        if self.settings_page.is_some() {
+            self.close_settings(cx);
+            return;
         }
+        self.settings_page = Some(SettingsPage {
+            plugin_fields: Default::default(),
+            model_menu_open: false,
+        });
+        self.ensure_plugin_fields(cx);
+        self.load_commit_models(cx);
         window.focus(&self.focus_handle);
         cx.notify();
+    }
+
+    /// Fetches the model list once for the commit model picker; later opens
+    /// reuse it. A failed load can be retried from the picker.
+    fn load_commit_models(&mut self, cx: &mut Context<Self>) {
+        if self.commit_models.is_some() || self.commit_models_loading {
+            return;
+        }
+        let InstallationState::Ready(installation) = &self.installation else {
+            return;
+        };
+        let installation = installation.clone();
+        self.commit_models_loading = true;
+        self.commit_models_error = None;
+        cx.spawn(async move |this, cx| {
+            let result = pi::available_models(installation).await;
+            this.update(cx, |this, cx| {
+                this.commit_models_loading = false;
+                match result {
+                    Ok(models) => this.commit_models = Some(models),
+                    Err(error) => this.commit_models_error = Some(error),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// A text field for every text or number plugin setting on the page.
@@ -3575,12 +3616,6 @@ impl HubView {
             }
         }
 
-        let header = h_flex().justify_end().child(
-            IconButton::new("close-settings", IconName::Close)
-                .tooltip(Tooltip::text("Close settings"))
-                .on_click(cx.listener(|this, _, _, cx| this.close_settings(cx))),
-        );
-
         let error_banner = error.map(|error| {
             h_flex()
                 .mt(px(16.))
@@ -3610,7 +3645,6 @@ impl HubView {
                     .max_w(px(720.))
                     .px(px(32.))
                     .py(px(28.))
-                    .child(header)
                     .children(error_banner)
                     .child(group("Appearance".into()))
                     .child(row(
@@ -3640,8 +3674,233 @@ impl HubView {
                         "Text size of code blocks and tool output.".into(),
                         stepper("buffer_font_size", current.buffer_font_size, (8., 32.), cx),
                     ))
+                    .child(group("Commit message".into()))
+                    .child(row(
+                        "Model".into(),
+                        "The model that writes commit messages in the Changes panel. Pi default uses pi's own model.".into(),
+                        self.render_commit_model_control(&current, cx),
+                    ))
+                    .child(group("Panels".into()))
+                    .child(row(
+                        "Pin panel sizes".into(),
+                        "Keep the left and right panels at their current width. They can still be opened and closed.".into(),
+                        Checkbox::new(
+                            "pin-panel-sizes",
+                            if current.pin_panel_sizes {
+                                ToggleState::Selected
+                            } else {
+                                ToggleState::Unselected
+                            },
+                        )
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            let on = Settings::get(cx).pin_panel_sizes;
+                            settings::set(cx, "pin_panel_sizes", json!(!on));
+                        }))
+                        .into_any_element(),
+                    ))
                     .children(plugin_rows),
             )
+            .into_any_element()
+    }
+
+    /// The commit model picker: a button showing the current choice and a
+    /// dropdown of pi's models grouped by provider, plus pi's own default.
+    fn render_commit_model_control(
+        &self,
+        current: &Settings,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let open = self
+            .settings_page
+            .as_ref()
+            .is_some_and(|page| page.model_menu_open);
+        let label = current
+            .commit_message_model
+            .clone()
+            .unwrap_or_else(|| "Pi default".into());
+        let button = h_flex()
+            .id("commit-model-button")
+            .h(ui_px(cx, 28.))
+            .w(px(280.))
+            .px(px(10.))
+            .gap(px(8.))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.element_background)
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.ghost_element_hover))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let was_open = this
+                    .settings_page
+                    .as_ref()
+                    .is_some_and(|page| page.model_menu_open);
+                if let Some(page) = &mut this.settings_page {
+                    page.model_menu_open = !was_open;
+                }
+                if !was_open {
+                    this.load_commit_models(cx);
+                }
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Label::new(label).size(LabelSize::Small).truncate()),
+            )
+            .child(
+                Icon::new(IconName::ChevronDown)
+                    .size(IconSize::XSmall)
+                    .color(Color::Muted),
+            );
+        let menu = open.then(|| self.render_commit_model_menu(current, cx));
+        div()
+            .relative()
+            .flex_none()
+            .child(button)
+            .when_some(menu, |this, menu| {
+                this.child(
+                    div().absolute().top_0().left_0().child(
+                        deferred(
+                            anchored()
+                                .anchor(gpui::Corner::BottomLeft)
+                                .snap_to_window_with_margin(px(8.))
+                                .child(div().pt(px(4.)).child(menu)),
+                        )
+                        .with_priority(1),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The dropdown list: pi's default, then every model under its provider.
+    fn render_commit_model_menu(&self, current: &Settings, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let selected = current.commit_message_model.clone();
+        let mut rows: Vec<AnyElement> =
+            vec![self.commit_model_row("Pi default".into(), None, selected.is_none(), cx)];
+        match &self.commit_models {
+            Some(models) => {
+                let mut provider: Option<&SharedString> = None;
+                for model in models {
+                    if provider != Some(&model.provider) {
+                        provider = Some(&model.provider);
+                        rows.push(
+                            div()
+                                .px(px(10.))
+                                .pt(px(8.))
+                                .pb(px(2.))
+                                .child(
+                                    Label::new(model.provider.to_uppercase())
+                                        .size(LabelSize::XSmall)
+                                        .color(Color::Placeholder)
+                                        .weight(FontWeight::MEDIUM),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                    let value = format!("{}/{}", model.provider, model.id);
+                    let is_selected =
+                        selected.as_ref().map(|model| model.as_str()) == Some(value.as_str());
+                    rows.push(self.commit_model_row(
+                        model.id.clone(),
+                        Some(value),
+                        is_selected,
+                        cx,
+                    ));
+                }
+            }
+            None => {
+                let text = match &self.commit_models_error {
+                    Some(error) => format!("Could not list models: {error}"),
+                    None => "Loading models…".to_string(),
+                };
+                rows.push(
+                    div()
+                        .px(px(10.))
+                        .py(px(8.))
+                        .child(Label::new(text).size(LabelSize::Small).color(Color::Muted))
+                        .into_any_element(),
+                );
+                if self.commit_models_error.is_some() {
+                    rows.push(
+                        div()
+                            .px(px(8.))
+                            .pb(px(4.))
+                            .child(Button::new("retry-commit-models", "Retry").on_click(
+                                cx.listener(|this, _, _, cx| this.load_commit_models(cx)),
+                            ))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+        v_flex()
+            .id("commit-model-menu")
+            .w(px(280.))
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .p(px(4.))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.elevated_surface_background)
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if let Some(page) = &mut this.settings_page {
+                    page.model_menu_open = false;
+                }
+                cx.notify();
+            }))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// One selectable line of the commit model dropdown; `None` is pi's default.
+    fn commit_model_row(
+        &self,
+        label: SharedString,
+        value: Option<String>,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let id = ElementId::Name(
+            format!("commit-model:{}", value.as_deref().unwrap_or("default")).into(),
+        );
+        h_flex()
+            .id(id)
+            .h(ui_px(cx, 28.))
+            .px(px(8.))
+            .gap(px(8.))
+            .cursor_pointer()
+            .hover(|style| style.bg(colors.element_hover))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(Label::new(label).size(LabelSize::Small).truncate()),
+            )
+            .when(selected, |this| {
+                this.child(
+                    Icon::new(IconName::Check)
+                        .size(IconSize::XSmall)
+                        .color(Color::Accent),
+                )
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                settings::set(
+                    cx,
+                    "commit_message_model",
+                    json!(value.clone().unwrap_or_default()),
+                );
+                if let Some(page) = &mut this.settings_page {
+                    page.model_menu_open = false;
+                }
+                cx.notify();
+            }))
             .into_any_element()
     }
 
