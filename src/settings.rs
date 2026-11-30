@@ -82,9 +82,6 @@ pub struct Settings {
     pub commit_message_model: Option<SharedString>,
     /// Side panels keep their width; they only open and close.
     pub pin_panel_sizes: bool,
-    /// Plugin settings: top-level `"<plugin id>.<key>"` values, checked
-    /// against each plugin's declarations where they are used.
-    pub plugin_values: serde_json::Map<String, Value>,
 }
 
 impl Default for Settings {
@@ -99,7 +96,6 @@ impl Default for Settings {
             commit_message_instructions: DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS.into(),
             commit_message_model: Some(DEFAULT_COMMIT_MESSAGE_MODEL.into()),
             pin_panel_sizes: false,
-            plugin_values: serde_json::Map::new(),
         }
     }
 }
@@ -157,13 +153,6 @@ impl Settings {
                 None => defaults.commit_message_model,
             },
             pin_panel_sizes: value["pin_panel_sizes"].as_bool().unwrap_or(false),
-            plugin_values: value
-                .as_object()
-                .into_iter()
-                .flatten()
-                .filter(|(key, _)| key.contains('.'))
-                .map(|(key, value)| (key.clone(), value.clone()))
-                .collect(),
         }
     }
 

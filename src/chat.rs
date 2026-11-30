@@ -6,9 +6,6 @@ mod dialog;
 mod log_viewer;
 mod mention;
 mod overlays;
-mod plugin_prompt;
-mod plugin_view;
-mod remote;
 mod scrollbar;
 mod slash;
 mod tree;
@@ -35,7 +32,6 @@ use crate::attachments::{self, Picture};
 use crate::jsonl::{JsonlMessage, JsonlProcess};
 use crate::markdown::{self, Node};
 use crate::pi::{self, Installation, ModelInfo};
-use crate::plugins::{self, CommandContext, PluginEvent, PluginRegistry};
 use crate::selectable::{SelectableText, TextSelection};
 use crate::sessions;
 use crate::settings::ui_px;
@@ -77,8 +73,6 @@ actions!(
         DialogDown,
         DialogConfirm,
         DialogCancel,
-        ReleasePluginView,
-        PromptCancel,
         CancelEdit,
     ]
 );
@@ -174,12 +168,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", DialogDown, Some(dialog::DIALOG_CONTEXT)),
         KeyBinding::new("enter", DialogConfirm, Some(dialog::DIALOG_CONTEXT)),
         KeyBinding::new("escape", DialogCancel, Some(dialog::DIALOG_CONTEXT)),
-        KeyBinding::new(
-            "escape",
-            ReleasePluginView,
-            Some(plugin_view::PLUGIN_VIEW_CONTEXT),
-        ),
-        KeyBinding::new("escape", PromptCancel, Some(plugin_prompt::PROMPT_CONTEXT)),
     ]);
     // The terminal's copy shortcut on Linux; compact is Ctrl+Alt+C there (keys.rs).
     #[cfg(not(target_os = "macos"))]
@@ -323,8 +311,6 @@ enum Row {
         images: Vec<Picture>,
         /// The user's choice; `None` follows the global default.
         expanded: Option<bool>,
-        /// The tool call id when a plugin draws a live view in this row.
-        view: Option<SharedString>,
         /// Everything the tool printed, for the log viewer.
         log: ToolLog,
     },
@@ -378,10 +364,6 @@ enum AfterFork {
 }
 
 pub struct ChatView {
-    /// How plugins name this open session (`sessions.*`).
-    handle: String,
-    /// pi commands sent for plugins, by request id.
-    plugin_calls: HashMap<String, remote::PluginCall>,
     workspace: PathBuf,
     session_file: Option<PathBuf>,
     session_name: Option<String>,
@@ -469,8 +451,6 @@ pub struct ChatView {
     focus_handle: FocusHandle,
     _events_task: Task<()>,
     _composer_subscription: Subscription,
-    plugins: Entity<PluginRegistry>,
-    _plugins_subscription: Subscription,
     _details_subscription: Subscription,
     /// Fonts and the theme change row heights and colors: re-measure.
     _appearance_subscriptions: [Subscription; 2],
@@ -485,15 +465,6 @@ pub struct ChatView {
     focus_dialog: bool,
     /// Free text typed for a select; answers the input it leads to.
     queued_dialog_answer: Option<String>,
-    /// Keyboard focus of the plugin view the user clicked into.
-    view_focus: FocusHandle,
-    /// The call whose view has the keyboard, and the modifiers it last saw.
-    focused_view: Option<(SharedString, gpui::Modifiers)>,
-    _frames_subscription: Subscription,
-    /// Fields of plugin prompts open in this chat's tool calls.
-    prompt_fields: Vec<plugin_prompt::PromptField>,
-    /// Move focus to the newest prompt on the next render.
-    focus_prompt: bool,
 }
 
 impl EventEmitter<ChatEvent> for ChatView {}
@@ -504,7 +475,6 @@ impl ChatView {
         workspace: PathBuf,
         session_file: Option<PathBuf>,
         installation: Installation,
-        plugins: Entity<PluginRegistry>,
         cx: &mut Context<Self>,
     ) -> Self {
         let composer = cx.new(|cx| TextInput::new(COMPOSER_PLACEHOLDER, cx).with_attachments());
@@ -519,15 +489,6 @@ impl ChatView {
             });
             cx.notify();
         });
-        // Plugin buttons in the composer reflect plugin state (e.g. recording),
-        // and plugin prompts open and close in tool calls.
-        let plugins_subscription = cx.observe(&plugins, |this, _, cx| {
-            this.sync_plugin_prompts(cx);
-            cx.notify();
-        });
-        // Plugin views repaint with every frame.
-        let frames = plugins.read(cx).frames().clone();
-        let frames_subscription = cx.observe(&frames, |_, _, cx| cx.notify());
         // The global default wins again: forget per-item choices. Heights change.
         let details_subscription = cx.observe_global::<DetailsExpanded>(|this, cx| {
             for row in &mut this.rows {
@@ -560,8 +521,6 @@ impl ChatView {
         let selection_subscription = cx.observe(&selection, |_, _, cx| cx.notify());
         let fd = mention::fd_binary(&installation);
         let mut this = Self {
-            handle: remote::next_handle(),
-            plugin_calls: HashMap::new(),
             workspace,
             session_file,
             session_name: None,
@@ -624,8 +583,6 @@ impl ChatView {
             focus_handle,
             _events_task: Task::ready(()),
             _composer_subscription: composer_subscription,
-            plugins,
-            _plugins_subscription: plugins_subscription,
             _details_subscription: details_subscription,
             _appearance_subscriptions: appearance_subscriptions,
             markdown_cache: HashMap::new(),
@@ -635,11 +592,6 @@ impl ChatView {
             dialog: None,
             focus_dialog: false,
             queued_dialog_answer: None,
-            view_focus: cx.focus_handle(),
-            focused_view: None,
-            _frames_subscription: frames_subscription,
-            prompt_fields: Vec::new(),
-            focus_prompt: false,
         };
         this.start_process(cx);
         this
@@ -647,35 +599,6 @@ impl ChatView {
 
     pub fn composer_focus_handle(&self, cx: &App) -> FocusHandle {
         self.composer.read(cx).focus_handle(cx)
-    }
-
-    /// Text a plugin sends to the composer of the active chat.
-    pub fn apply_plugin_edit(&mut self, event: &PluginEvent, cx: &mut Context<Self>) {
-        match event {
-            PluginEvent::ComposerInsert {
-                text,
-                replace_last,
-                space_before,
-            } => self.composer.update(cx, |composer, cx| {
-                composer.insert_text(text, *replace_last, *space_before, cx)
-            }),
-            PluginEvent::ComposerSetText(text) => {
-                let text = text.clone();
-                self.composer
-                    .update(cx, |composer, cx| composer.set_text(text, cx));
-            }
-            PluginEvent::Notify { .. } | PluginEvent::Request(_) => {}
-        }
-    }
-
-    fn run_plugin_command(&mut self, command: &str, cx: &mut Context<Self>) {
-        let context = CommandContext {
-            workspace: Some(self.workspace.clone()),
-            session: self.session_file.clone(),
-        };
-        self.plugins.update(cx, |registry, cx| {
-            registry.run_command(command, context, cx)
-        });
     }
 
     /// Renames the session through pi (`set_session_name`).
@@ -723,11 +646,9 @@ impl ChatView {
         self._events_task = Task::ready(());
         self.connection = Connection::Failed(String::new());
         self.installation = installation;
-        self.fail_plugin_calls(cx);
         // Restores the composer if a question was using it; the rows go anyway.
         self.close_dialog(dialog::DialogState::Closed, &mut Vec::new(), cx);
         self.queued_dialog_answer = None;
-        self.focused_view = None;
         self.running = false;
         self.pending_prompt = false;
         self.switching_model = false;
@@ -758,12 +679,10 @@ impl ChatView {
         self._events_task = Task::ready(());
         self.running = false;
         self.widgets.clear();
-        let extensions = self.plugins.read(cx).pi_extensions().to_vec();
         let spawned = pi::spawn_pi(
             &self.installation,
             &self.workspace,
             self.session_file.as_deref(),
-            &extensions,
         );
         match spawned {
             Ok((process, receiver)) => {
@@ -923,7 +842,6 @@ impl ChatView {
         let summary_before = (self.is_running(), self.title(), self.session_file.clone());
         let mut changed = Vec::new();
         let mut settled = false;
-        self.forward_to_plugins(&batch, cx);
         for message in batch {
             match message {
                 JsonlMessage::Record(record) => {
@@ -1029,7 +947,6 @@ impl ChatView {
                     output: String::new(),
                     images: Vec::new(),
                     expanded: None,
-                    view: None,
                     log: ToolLog {
                         started: Some(Instant::now()),
                         ..ToolLog::default()
@@ -1038,15 +955,6 @@ impl ChatView {
                 if let Some(call_id) = record["toolCallId"].as_str() {
                     self.tool_rows
                         .insert(call_id.to_string(), self.rows.len() - 1);
-                    self.open_plugin_view(record, call_id, cx);
-                    let context = CommandContext {
-                        workspace: Some(self.workspace.clone()),
-                        session: self.session_file.clone(),
-                    };
-                    let tool = record["toolName"].as_str().unwrap_or_default();
-                    self.plugins.update(cx, |registry, cx| {
-                        registry.tool_started(tool, call_id, &record["args"], &context, cx)
-                    });
                 }
             }
             "tool_execution_update" | "tool_execution_end" => {
@@ -1107,9 +1015,6 @@ impl ChatView {
                         };
                     }
                     changed.push(index);
-                }
-                if finished && let Some(call_id) = record["toolCallId"].as_str() {
-                    self.close_call_prompts(call_id, cx);
                 }
             }
             "auto_retry_start" => self.push_notice(
@@ -1174,9 +1079,6 @@ impl ChatView {
     }
 
     fn apply_response(&mut self, record: &Value, cx: &mut Context<Self>) {
-        if self.finish_plugin_call(record, cx) {
-            return;
-        }
         // Not a user prompt: it must not end the wait for one the user sent.
         if let Some(server) = record["id"]
             .as_str()
@@ -2471,7 +2373,6 @@ impl ChatView {
         self.finish_streaming(changed);
         self.close_dialog(dialog::DialogState::Closed, changed, cx);
         self.queued_dialog_answer = None;
-        self.fail_plugin_calls(cx);
         let status =
             status.map_or_else(|| "unknown status".to_string(), |status| status.to_string());
         let mut text = format!("pi exited ({status}).");
@@ -2833,13 +2734,8 @@ impl ChatView {
                 output,
                 images,
                 expanded,
-                view,
                 log,
             } => {
-                let plugin_view = view
-                    .as_ref()
-                    .map(|call_id| self.render_plugin_view(call_id, name, cx));
-                let plugin_prompt = self.render_plugin_prompt(index, window, cx);
                 let has_details = !output.is_empty() || !images.is_empty();
                 let (code_size, code_line) = crate::settings::Settings::get(cx).dense_code_size();
                 let running = *status == ToolStatus::Running;
@@ -2941,8 +2837,6 @@ impl ChatView {
                                 }),
                         )
                     })
-                    .children(plugin_prompt)
-                    .children(plugin_view)
                     .into_any_element()
             }
             Row::Summary {
@@ -3577,40 +3471,8 @@ impl ChatView {
         } else {
             "Send"
         };
-        let plugin_buttons: Vec<AnyElement> = {
-            let registry = self.plugins.read(cx);
-            registry
-                .composer_commands()
-                .map(|command| {
-                    let active = registry.is_command_active(&command.id);
-                    let tooltip = Tooltip::with_optional_keys(
-                        command.title.clone(),
-                        command
-                            .keybinding
-                            .as_deref()
-                            .map(|keys| plugins::display_keys(keys).into()),
-                    );
-                    let command_id = command.id.clone();
-                    IconButton::new(
-                        ElementId::Name(format!("plugin-command:{}", command.id).into()),
-                        command.icon,
-                    )
-                    .size(ButtonSize::Medium)
-                    .when(active, |this| {
-                        this.style(ButtonStyle::Tinted(TintColor::Error))
-                    })
-                    .tooltip(tooltip)
-                    .on_click(
-                        cx.listener(move |this, _, _, cx| this.run_plugin_command(&command_id, cx)),
-                    )
-                    .into_any_element()
-                })
-                .collect()
-        };
-
         let actions = h_flex()
             .gap(px(4.))
-            .children(plugin_buttons)
             .when(self.running, |this| {
                 this.child(
                     IconButton::new("stop-run", IconName::Stop)
@@ -3738,8 +3600,6 @@ impl Focusable for ChatView {
 impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.focus_pending_dialog(window, cx);
-        self.focus_new_prompt(window, cx);
-        self.sync_plugin_view_focus(window, cx);
         let colors = cx.theme().colors.clone();
         let body = if self.rows.is_empty() {
             let content = match &self.connection {
@@ -3825,7 +3685,6 @@ impl Render for ChatView {
             .on_action(cx.listener(Self::dialog_down))
             .on_action(cx.listener(Self::dialog_confirm))
             .on_action(cx.listener(Self::dialog_cancel))
-            .on_action(cx.listener(Self::release_plugin_view))
             .on_key_down(cx.listener(|this, event, window, cx| {
                 // Only while the card has the keys, not while typing in the composer.
                 if this.focus_handle.is_focused(window) {
@@ -3986,7 +3845,6 @@ fn history_rows(messages: &[Value]) -> Vec<Row> {
                         output: String::new(),
                         images: Vec::new(),
                         expanded: None,
-                        view: None,
                         log: ToolLog::default(),
                     });
                     if let Some(id) = block["id"].as_str() {
@@ -4039,7 +3897,6 @@ fn history_rows(messages: &[Value]) -> Vec<Row> {
                     output: tail_lines(text),
                     images: Vec::new(),
                     expanded: None,
-                    view: None,
                     log: ToolLog {
                         text: Arc::from(text),
                         file: message["fullOutputPath"].as_str().map(PathBuf::from),

@@ -220,7 +220,7 @@ div()
     .on_action(cx.listener(Self::cancel_run))
 ```
 
-`KeyBinding`s for the `Chat` context are registered separately. An action handler receives `&SendMessage`, `&mut Window` and `&mut Context<Self>`. Actions with data (we use one for plugin commands) use `#[derive(gpui::Action)]` with `#[action(namespace = ..., no_json)]`. `KeyBinding::new` panics on an invalid keystroke, so validate user-provided keystrokes with `Keystroke::parse` first.
+`KeyBinding`s for the `Chat` context are registered separately. An action handler receives `&SendMessage`, `&mut Window` and `&mut Context<Self>`. Actions with data (e.g. `SelectSession` for ⌘1…⌘9) use `#[derive(gpui::Action)]` with `#[action(namespace = ..., no_json)]`. `KeyBinding::new` panics on an invalid keystroke.
 
 Mouse and keyboard must trigger the same action. Keep a `FocusHandle`, hand focus to the editor correctly and restore it after popups close. `key_context` does not set focus by itself.
 

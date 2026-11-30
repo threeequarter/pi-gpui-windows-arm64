@@ -26,10 +26,6 @@ use crate::mcp;
 use crate::pi::{self, Installation};
 use crate::pi_updates;
 use crate::platform;
-use crate::plugins::{
-    CommandContext, PluginEvent, PluginRegistry, PluginReply, PluginRequest, PluginSetting,
-    RunPluginCommand, SettingKind,
-};
 use crate::project_watcher::ProjectWatcher;
 use crate::sessions::{self, SessionSummary};
 use crate::settings::{self, Settings, ui_px};
@@ -67,7 +63,6 @@ pub struct SelectSession {
 
 const KEY_CONTEXT: &str = "Hub";
 const RENAME_CONTEXT: &str = "SessionRename";
-const SETTINGS_FIELD_CONTEXT: &str = "SettingsField";
 /// Height of the strip of open session tabs above the chat.
 const TAB_BAR_HEIGHT: f32 = 34.;
 const SESSIONS_PER_WORKSPACE: usize = 20;
@@ -184,10 +179,8 @@ enum UpdatePopover {
     Extensions,
 }
 
-/// Text fields of the open Settings page (the other controls need no state).
+/// State of the open Settings page.
 struct SettingsPage {
-    /// Text and number fields of plugin settings, by settings.json key.
-    plugin_fields: std::collections::HashMap<String, Entity<TextInput>>,
     /// The commit model dropdown is open.
     model_menu_open: bool,
 }
@@ -360,8 +353,7 @@ pub struct HubView {
     mcp_checking: bool,
     _mcp_task: Task<()>,
     focus_handle: FocusHandle,
-    plugins: Entity<PluginRegistry>,
-    _plugin_subscriptions: Vec<Subscription>,
+    _updater_subscription: Subscription,
     _check_task: Task<()>,
     _prompt_task: Task<()>,
     _open_task: Task<()>,
@@ -383,25 +375,8 @@ impl HubView {
             settings::apply_theme_for(window.appearance(), cx)
         })
         .detach();
-        // The page shows the current values; refresh fields not being edited.
-        cx.observe_global::<Settings>(|this: &mut Self, cx| {
-            if let Some(page) = &this.settings_page {
-                let settings = Settings::get(cx).clone();
-                for (key, input) in &page.plugin_fields {
-                    let Some(setting) = this.plugins.read(cx).setting(key).cloned() else {
-                        continue;
-                    };
-                    let value = setting.text(&setting.value(&settings));
-                    input.update(cx, |input, cx| {
-                        if input.text() != value {
-                            input.set_text(value, cx);
-                        }
-                    });
-                }
-            }
-            cx.notify();
-        })
-        .detach();
+        // The page shows the current values.
+        cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
         // Installed or updated pi in a terminal? Coming back checks again.
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active()
@@ -414,38 +389,28 @@ impl HubView {
         let state_path = state_file_path();
         let expanded = state_path.as_deref().is_some_and(load_expand_details);
         cx.set_global(DetailsExpanded { expanded });
-        let plugins = cx.new(|cx| PluginRegistry::new(KEY_CONTEXT, cx));
-        let plugin_subscriptions = vec![
-            cx.subscribe(&plugins, Self::on_plugin_event),
-            // Plugin statuses live in the title bar.
-            cx.observe(&plugins, |this, _, cx| {
-                // Plugins load after the window opens; their fields may be new.
-                this.ensure_plugin_fields(cx);
-                cx.notify();
-            }),
-            // The update chip lives in the title bar; manual checks report here.
-            cx.observe(&AutoUpdater::global(cx), |this, updater, cx| {
-                let result = updater.update(cx, |updater, _| updater.take_manual_result());
-                if let Some(result) = result {
-                    let current = updater.read(cx).current_version();
-                    this.notice = match result {
-                        UpdateStatus::UpToDate | UpdateStatus::Idle => Some((
-                            format!("Pi GPUI {current} is up to date."),
-                            Color::Default,
-                        )),
-                        UpdateStatus::Ready(version) => Some((
-                            format!("Pi GPUI {version} is ready: use \"Restart to update\" in the title bar."),
-                            Color::Default,
-                        )),
-                        UpdateStatus::Failed(error) => {
-                            Some((format!("Update failed: {error}"), Color::Warning))
-                        }
-                        UpdateStatus::Checking | UpdateStatus::Downloading(_) => None,
-                    };
-                }
-                cx.notify();
-            }),
-        ];
+        // The update chip lives in the title bar; manual checks report here.
+        let updater_subscription = cx.observe(&AutoUpdater::global(cx), |this, updater, cx| {
+            let result = updater.update(cx, |updater, _| updater.take_manual_result());
+            if let Some(result) = result {
+                let current = updater.read(cx).current_version();
+                this.notice = match result {
+                    UpdateStatus::UpToDate | UpdateStatus::Idle => Some((
+                        format!("Pi GPUI {current} is up to date."),
+                        Color::Default,
+                    )),
+                    UpdateStatus::Ready(version) => Some((
+                        format!("Pi GPUI {version} is ready: use \"Restart to update\" in the title bar."),
+                        Color::Default,
+                    )),
+                    UpdateStatus::Failed(error) => {
+                        Some((format!("Update failed: {error}"), Color::Warning))
+                    }
+                    UpdateStatus::Checking | UpdateStatus::Downloading(_) => None,
+                };
+            }
+            cx.notify();
+        });
         let docks = state_path.as_deref().map(load_docks).unwrap_or_default();
         let diff_panel = cx.new(DiffPanel::new);
         cx.subscribe_in(
@@ -523,8 +488,7 @@ impl HubView {
             mcp_checking: false,
             _mcp_task: Task::ready(()),
             focus_handle: cx.focus_handle(),
-            plugins,
-            _plugin_subscriptions: plugin_subscriptions,
+            _updater_subscription: updater_subscription,
             _check_task: Task::ready(()),
             _prompt_task: Task::ready(()),
             _open_task: Task::ready(()),
@@ -717,55 +681,6 @@ impl HubView {
         cx.notify();
     }
 
-    fn on_plugin_event(
-        &mut self,
-        _: Entity<PluginRegistry>,
-        event: &PluginEvent,
-        cx: &mut Context<Self>,
-    ) {
-        match event {
-            PluginEvent::Notify { message, color } => {
-                self.notice = Some((message.clone(), *color));
-                cx.notify();
-            }
-            PluginEvent::Request(request) => self.handle_plugin_request(request.clone(), cx),
-            PluginEvent::ComposerInsert { .. } | PluginEvent::ComposerSetText(_) => {
-                match &self.active_chat {
-                    Some(chat) => chat.update(cx, |chat, cx| chat.apply_plugin_edit(event, cx)),
-                    None => {
-                        self.notice = Some((
-                            "Open a session first: the plugin has nowhere to insert text."
-                                .to_string(),
-                            Color::Warning,
-                        ));
-                        cx.notify();
-                    }
-                }
-            }
-        }
-    }
-
-    fn run_plugin_command(
-        &mut self,
-        action: &RunPluginCommand,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let context = match &self.active_chat {
-            Some(chat) => {
-                let chat = chat.read(cx);
-                CommandContext {
-                    workspace: Some(chat.workspace().to_path_buf()),
-                    session: chat.session_file().map(Path::to_path_buf),
-                }
-            }
-            None => CommandContext::default(),
-        };
-        self.plugins.update(cx, |registry, cx| {
-            registry.run_command(&action.command, context, cx)
-        });
-    }
-
     fn check_installation(&mut self, cx: &mut Context<Self>) {
         self.installation = InstallationState::Checking;
         let check = cx.background_spawn(async { pi::check_installation() });
@@ -921,11 +836,6 @@ impl HubView {
         }
         // Dropping the chats closes their pi processes. Session files stay untouched.
         let removed = self.workspaces.remove(index);
-        for chat in &removed.chats {
-            let handle = chat.view.read(cx).handle().to_string();
-            self.plugins
-                .update(cx, |registry, cx| registry.session_closed(&handle, cx));
-        }
         if let Some(active) = &self.active_chat
             && removed.chats.iter().any(|chat| chat.view == *active)
         {
@@ -1122,8 +1032,7 @@ impl HubView {
             }
         };
         let workspace_path = workspace.to_path_buf();
-        let plugins = self.plugins.clone();
-        let view = cx.new(|cx| ChatView::new(workspace_path, session, installation, plugins, cx));
+        let view = cx.new(|cx| ChatView::new(workspace_path, session, installation, cx));
         let subscription = cx.subscribe(&view, Self::on_chat_event);
         let entry = self.entry_mut(workspace)?;
         entry.expanded = true;
@@ -1131,487 +1040,12 @@ impl HubView {
             view: view.clone(),
             _subscription: subscription,
         });
-        self.report_session_state(&view, cx);
         if activate {
             self.activate(view.clone(), cx);
         } else {
             cx.notify();
         }
         Some(view)
-    }
-
-    /// Tells plugins that follow this session about its new summary.
-    fn report_session_state(&mut self, chat: &Entity<ChatView>, cx: &mut Context<Self>) {
-        let handle = chat.read(cx).handle().to_string();
-        if !self.plugins.read(cx).wants_session_events(&handle) {
-            return;
-        }
-        let info = self.session_info(chat, cx);
-        self.plugins
-            .update(cx, |registry, cx| registry.session_state(&handle, info, cx));
-    }
-
-    fn session_info(&self, chat: &Entity<ChatView>, cx: &App) -> Value {
-        let mut info = chat.read(cx).info();
-        info["active"] = json!(self.active_chat.as_ref() == Some(chat));
-        info
-    }
-
-    fn chat_by_handle(&self, handle: &str, cx: &App) -> Option<Entity<ChatView>> {
-        self.workspaces
-            .iter()
-            .flat_map(|entry| entry.chats.iter())
-            .find(|chat| chat.view.read(cx).handle() == handle)
-            .map(|chat| chat.view.clone())
-    }
-
-    /// `sessions.*` requests from plugins with the `sessions` permission.
-    fn handle_plugin_request(&mut self, request: PluginRequest, cx: &mut Context<Self>) {
-        let PluginRequest {
-            reply,
-            method,
-            params,
-        } = request;
-        let plugins = self.plugins.clone();
-        match method.as_str() {
-            "sessions.list" => self.list_sessions_for_plugin(&params, reply, cx),
-            "sessions.open" => self.open_session_for_plugin(&params, reply, cx),
-            "sessions.rename" => self.rename_session_for_plugin(&params, reply, cx),
-            "app.checkUpdates" => self.check_updates_for_plugin(reply, cx),
-            "app.restart" => self.restart_app_for_plugin(&params, reply, cx),
-            _ if method.starts_with("app.") => {
-                reply.finish(&plugins, Err(format!("unknown method {method}")), cx)
-            }
-            _ => {
-                let handle = params["session"].as_str().unwrap_or_default();
-                let Some(chat) = self.chat_by_handle(handle, cx) else {
-                    let error = format!("no open session \"{handle}\"; see sessions.list");
-                    reply.finish(&plugins, Err(error), cx);
-                    return;
-                };
-                match method.as_str() {
-                    "sessions.get" => {
-                        let info = self.session_info(&chat, cx);
-                        reply.finish(&plugins, Ok(info), cx);
-                    }
-                    "sessions.focus" => {
-                        self.activate(chat.clone(), cx);
-                        let info = self.session_info(&chat, cx);
-                        reply.finish(&plugins, Ok(info), cx);
-                    }
-                    "sessions.prompt" => {
-                        chat.update(cx, |chat, cx| chat.plugin_prompt(&params, reply, cx))
-                    }
-                    "sessions.abort" => chat.update(cx, |chat, cx| chat.plugin_abort(reply, cx)),
-                    "sessions.answer" => {
-                        chat.update(cx, |chat, cx| chat.plugin_answer(&params, reply, cx))
-                    }
-                    "sessions.rpc" => {
-                        chat.update(cx, |chat, cx| chat.plugin_rpc(&params, reply, cx))
-                    }
-                    "sessions.reload" => self.reload_session_for_plugin(chat, &params, reply, cx),
-                    _ => reply.finish(&plugins, Err(format!("unknown method {method}")), cx),
-                }
-            }
-        }
-    }
-
-    /// `sessions.rename`: an open session (by id or file) through its pi, a
-    /// closed one through a short-lived pi, like renaming in the sidebar.
-    fn rename_session_for_plugin(
-        &mut self,
-        params: &Value,
-        reply: PluginReply,
-        cx: &mut Context<Self>,
-    ) {
-        let plugins = self.plugins.clone();
-        let name = params["name"]
-            .as_str()
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        if name.is_empty() {
-            reply.finish(&plugins, Err("name is empty".into()), cx);
-            return;
-        }
-        let file = params["file"]
-            .as_str()
-            .filter(|file| !file.is_empty())
-            .map(PathBuf::from);
-        let open = match (params["session"].as_str(), &file) {
-            (Some(handle), _) if !handle.is_empty() => match self.chat_by_handle(handle, cx) {
-                Some(chat) => Some(chat),
-                None => {
-                    let error = format!("no open session \"{handle}\"; see sessions.list");
-                    reply.finish(&plugins, Err(error), cx);
-                    return;
-                }
-            },
-            (_, Some(file)) => self
-                .open_chats()
-                .into_iter()
-                .find(|chat| chat.read(cx).session_file() == Some(file.as_path())),
-            _ => {
-                reply.finish(&plugins, Err("give a session id or a file".into()), cx);
-                return;
-            }
-        };
-        if let Some(chat) = open {
-            let command = json!({ "type": "set_session_name", "name": name });
-            chat.update(cx, |chat, cx| {
-                chat.plugin_rpc(&json!({ "command": command }), reply, cx)
-            });
-            return;
-        }
-        let Some(file) = file.filter(|file| file.is_file()) else {
-            reply.finish(&plugins, Err("no such session file".into()), cx);
-            return;
-        };
-        // The project whose session folder holds the file.
-        let workspace = params["workspace"].as_str().map(PathBuf::from).or_else(|| {
-            let folder = file.parent()?;
-            self.workspaces
-                .iter()
-                .find(|entry| {
-                    sessions::session_directories(&entry.path)
-                        .iter()
-                        .any(|directory| directory == folder)
-                })
-                .map(|entry| entry.path.clone())
-        });
-        let Some(workspace) = workspace else {
-            reply.finish(
-                &plugins,
-                Err("give the session's project as workspace".into()),
-                cx,
-            );
-            return;
-        };
-        let InstallationState::Ready(installation) = &self.installation else {
-            reply.finish(&plugins, Err("pi is not ready yet".into()), cx);
-            return;
-        };
-        let installation = installation.clone();
-        self.renaming_sessions.insert(file.clone());
-        cx.notify();
-        let task = cx.background_spawn({
-            let file = file.clone();
-            let workspace = workspace.clone();
-            async move {
-                if let Some(holder) = sessions::foreign_lease_holder(&file) {
-                    return Err(format!("the session is open in {holder}"));
-                }
-                pi::rename_session(installation, workspace, file, name).await
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            this.update(cx, |this, cx| {
-                this.renaming_sessions.remove(&file);
-                this.load_sessions(&workspace, cx);
-                reply.finish(&this.plugins, result.map(|()| json!({})), cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// `sessions.reload`: a fresh pi for one session, like ⌘⇧R does for all.
-    fn reload_session_for_plugin(
-        &mut self,
-        chat: Entity<ChatView>,
-        params: &Value,
-        reply: PluginReply,
-        cx: &mut Context<Self>,
-    ) {
-        if chat.read(cx).is_running() && params["force"].as_bool() != Some(true) {
-            let error = "pi is working in this session; stop it first or pass force".to_string();
-            reply.finish(&self.plugins, Err(error), cx);
-            return;
-        }
-        let check = cx.background_spawn(async { pi::check_installation() });
-        cx.spawn(async move |this, cx| {
-            let result = check.await;
-            this.update(cx, |this, cx| {
-                let installation = match result {
-                    Ok(installation) => installation,
-                    Err(error) => {
-                        let message = error.to_string();
-                        this.installation = InstallationState::Failed(error);
-                        this.sync_diff_installation(cx);
-                        reply.finish(&this.plugins, Err(message), cx);
-                        cx.notify();
-                        return;
-                    }
-                };
-                let version = installation.version;
-                AutoUpdater::global(cx).update(cx, |updater, _| updater.set_pi_version(version));
-                this.installation = InstallationState::Ready(installation.clone());
-                this.sync_diff_installation(cx);
-                chat.update(cx, |chat, cx| chat.restart(installation, cx));
-                let info = this.session_info(&chat, cx);
-                reply.finish(&this.plugins, Ok(info), cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// `app.checkUpdates`: checks the app (and stages a newer release) and
-    /// pi with its packages, then answers with both.
-    fn check_updates_for_plugin(&mut self, reply: PluginReply, cx: &mut Context<Self>) {
-        let installation = match &self.installation {
-            InstallationState::Ready(installation) => Some(installation.clone()),
-            _ => None,
-        };
-        let pi_version = installation
-            .as_ref()
-            .map(|installation| installation.version);
-        let pi_check = cx.background_spawn(async move {
-            installation.map(|installation| pi_updates::check(&installation))
-        });
-        let updater = AutoUpdater::global(cx);
-        let current = updater.read(cx).current_version();
-        let app_check = updater.update(cx, |updater, cx| updater.check_and_wait(cx));
-        cx.spawn(async move |this, cx| {
-            let pi = pi_check.await;
-            let status = app_check.await.unwrap_or(UpdateStatus::Idle);
-            this.update(cx, |this, cx| {
-                let mut app = json!({ "version": current.to_string() });
-                match status {
-                    UpdateStatus::Ready(version) => {
-                        app["status"] = json!("ready");
-                        app["available"] = json!(version.to_string());
-                    }
-                    UpdateStatus::Failed(error) => {
-                        app["status"] = json!("failed");
-                        app["error"] = json!(error);
-                    }
-                    _ => app["status"] = json!("upToDate"),
-                }
-                let mut result = json!({ "app": app });
-                if let Some(updates) = pi {
-                    result["pi"] = json!({
-                        "version": pi_version.map(|version| version.to_string()),
-                        "available": updates.pi.map(|version| version.to_string()),
-                    });
-                    result["packages"] = updates
-                        .packages
-                        .iter()
-                        .map(|package| {
-                            json!({
-                                "source": package.source,
-                                "name": package.name,
-                                "current": package.current,
-                                "available": package.latest,
-                            })
-                        })
-                        .collect();
-                    this.pi_updates = updates;
-                }
-                reply.finish(&this.plugins, Ok(result), cx);
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// `app.restart`: quits and starts the app again, applying a downloaded
-    /// update. Answers first, so the plugin can report it.
-    fn restart_app_for_plugin(
-        &mut self,
-        params: &Value,
-        reply: PluginReply,
-        cx: &mut Context<Self>,
-    ) {
-        let running = self
-            .open_chats()
-            .iter()
-            .filter(|chat| chat.read(cx).is_running())
-            .count();
-        if running > 0 && params["force"].as_bool() != Some(true) {
-            let error = format!(
-                "pi is working in {running} session(s); running work would stop. Pass force to restart anyway"
-            );
-            reply.finish(&self.plugins, Err(error), cx);
-            return;
-        }
-        let updater = AutoUpdater::global(cx);
-        let update = match updater.read(cx).status() {
-            UpdateStatus::Ready(version) => Some(version.to_string()),
-            _ => None,
-        };
-        reply.finish(
-            &self.plugins,
-            Ok(json!({ "restarting": true, "update": update })),
-            cx,
-        );
-        cx.spawn(async move |_, cx| {
-            // Time for the answer to reach the plugin and its client.
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(800))
-                .await;
-            updater.update(cx, |updater, cx| updater.restart(cx)).ok();
-        })
-        .detach();
-    }
-
-    /// Projects in the sidebar with their recent sessions, and the open ones.
-    fn list_sessions_for_plugin(
-        &mut self,
-        params: &Value,
-        reply: PluginReply,
-        cx: &mut Context<Self>,
-    ) {
-        let limit = params["limit"].as_u64().unwrap_or(20).clamp(1, 200) as usize;
-        let projects: Vec<PathBuf> = self
-            .workspaces
-            .iter()
-            .map(|entry| entry.path.clone())
-            .collect();
-        let listing = cx.background_spawn(async move {
-            projects
-                .into_iter()
-                .map(|path| {
-                    let sessions = sessions::list_sessions(&path, limit);
-                    (path, sessions)
-                })
-                .collect::<Vec<_>>()
-        });
-        cx.spawn(async move |this, cx| {
-            let listed = listing.await;
-            this.update(cx, |this, cx| {
-                let open: Vec<Entity<ChatView>> = this
-                    .workspaces
-                    .iter()
-                    .flat_map(|entry| entry.chats.iter().map(|chat| chat.view.clone()))
-                    .collect();
-                let projects: Vec<Value> = listed
-                    .iter()
-                    .map(|(path, summaries)| {
-                        let name = this
-                            .workspaces
-                            .iter()
-                            .find(|entry| entry.path == *path)
-                            .map(|entry| entry.name.to_string());
-                        let sessions: Vec<Value> = summaries
-                            .iter()
-                            .map(|summary| {
-                                let handle = open
-                                    .iter()
-                                    .find(|chat| {
-                                        chat.read(cx).session_file() == Some(summary.path.as_path())
-                                    })
-                                    .map(|chat| chat.read(cx).handle().to_string());
-                                json!({
-                                    "file": summary.path,
-                                    "title": summary.title,
-                                    "modified": summary
-                                        .modified
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .map(|age| age.as_millis() as u64)
-                                        .unwrap_or_default(),
-                                    "hidden": this.hidden_sessions.contains(&summary.path),
-                                    "open": handle,
-                                })
-                            })
-                            .collect();
-                        json!({ "path": path, "name": name, "sessions": sessions })
-                    })
-                    .collect();
-                let open: Vec<Value> = open
-                    .iter()
-                    .map(|chat| this.session_info(chat, cx))
-                    .collect();
-                let result = json!({ "projects": projects, "open": open });
-                reply.finish(&this.plugins, Ok(result), cx);
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    /// Opens a session file (or a new session when `file` is absent) in a
-    /// project, adding the project to the sidebar if needed.
-    fn open_session_for_plugin(
-        &mut self,
-        params: &Value,
-        reply: PluginReply,
-        cx: &mut Context<Self>,
-    ) {
-        let plugins = self.plugins.clone();
-        let focus = params["focus"].as_bool().unwrap_or(false);
-        let file = params["file"]
-            .as_str()
-            .filter(|file| !file.is_empty())
-            .map(PathBuf::from);
-        if let Some(file) = &file
-            && let Some(chat) = self
-                .workspaces
-                .iter()
-                .flat_map(|entry| entry.chats.iter())
-                .find(|chat| chat.view.read(cx).session_file() == Some(file.as_path()))
-                .map(|chat| chat.view.clone())
-        {
-            if focus {
-                self.activate(chat.clone(), cx);
-            }
-            let info = self.session_info(&chat, cx);
-            reply.finish(&plugins, Ok(info), cx);
-            return;
-        }
-        let Some(workspace) = params["workspace"]
-            .as_str()
-            .map(PathBuf::from)
-            .and_then(|path| dunce::canonicalize(path).ok())
-            .filter(|path| path.is_dir())
-        else {
-            reply.finish(
-                &plugins,
-                Err("workspace: give the path of an existing project folder".into()),
-                cx,
-            );
-            return;
-        };
-        if self.entry_mut(&workspace).is_none() {
-            self.add_workspace(workspace.clone(), cx);
-            self.save(cx);
-        }
-        let Some(file) = file else {
-            let result = self
-                .start_chat_with(&workspace, None, focus, cx)
-                .map(|chat| self.session_info(&chat, cx))
-                .ok_or_else(|| "pi is not ready yet".to_string());
-            reply.finish(&plugins, result, cx);
-            return;
-        };
-        if !file.is_file() {
-            let error = format!("no session file {}", file.display());
-            reply.finish(&plugins, Err(error), cx);
-            return;
-        }
-        let lease = cx.background_spawn({
-            let file = file.clone();
-            async move { sessions::foreign_lease_holder(&file) }
-        });
-        cx.spawn(async move |this, cx| {
-            let holder = lease.await;
-            this.update(cx, |this, cx| {
-                let result = match holder {
-                    Some(holder) => Err(format!("the session is open in {holder}")),
-                    None => this
-                        .start_chat_with(&workspace, Some(file), focus, cx)
-                        .map(|chat| this.session_info(&chat, cx))
-                        .ok_or_else(|| "pi is not ready yet".to_string()),
-                };
-                reply.finish(&plugins, result, cx);
-            })
-            .ok();
-        })
-        .detach();
     }
 
     fn activate(&mut self, view: Entity<ChatView>, cx: &mut Context<Self>) {
@@ -1628,10 +1062,7 @@ impl HubView {
 
     fn on_chat_event(&mut self, chat: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
-            ChatEvent::Changed => {
-                self.report_session_state(&chat, cx);
-                cx.notify();
-            }
+            ChatEvent::Changed => cx.notify(),
             ChatEvent::NewSession => {
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.start_chat(&workspace, None, cx);
@@ -1692,7 +1123,6 @@ impl HubView {
             || self.pi_updating.is_some()
             || self.reloading_sessions
             || self.opening_session.is_some()
-            || self.plugins.read(cx).has_busy_status()
             || self.workspaces.iter().any(|entry| {
                 entry.refreshing
                     || entry.chats.iter().any(|chat| {
@@ -3342,10 +2772,8 @@ impl HubView {
             return;
         }
         self.settings_page = Some(SettingsPage {
-            plugin_fields: Default::default(),
             model_menu_open: false,
         });
-        self.ensure_plugin_fields(cx);
         self.load_commit_models(cx);
         window.focus(&self.focus_handle);
         cx.notify();
@@ -3378,78 +2806,6 @@ impl HubView {
         .detach();
     }
 
-    /// A text field for every text or number plugin setting on the page.
-    fn ensure_plugin_fields(&mut self, cx: &mut Context<Self>) {
-        let Some(page) = &self.settings_page else {
-            return;
-        };
-        let settings = Settings::get(cx).clone();
-        let missing: Vec<PluginSetting> = self
-            .plugins
-            .read(cx)
-            .settings_sections()
-            .into_iter()
-            .flat_map(|(_, settings)| settings)
-            .filter(|setting| {
-                matches!(
-                    setting.kind,
-                    SettingKind::Text { .. } | SettingKind::Number { .. }
-                ) && !page.plugin_fields.contains_key(&setting.full_key())
-            })
-            .collect();
-        let mut fields = Vec::new();
-        for setting in missing {
-            let value = setting.text(&setting.value(&settings));
-            let input = cx.new(|cx| {
-                let placeholder = match &setting.kind {
-                    SettingKind::Text { placeholder, .. } => placeholder.clone(),
-                    _ => SharedString::default(),
-                };
-                let mut input = TextInput::single_line(placeholder, cx);
-                input.set_text(value, cx);
-                if matches!(setting.kind, SettingKind::Text { secret: true, .. }) {
-                    input.set_masked(true, cx);
-                }
-                input
-            });
-            fields.push((setting.full_key(), input));
-        }
-        if let Some(page) = &mut self.settings_page {
-            page.plugin_fields.extend(fields);
-        }
-    }
-
-    /// Saves a plugin text or number field when it is confirmed or loses
-    /// focus; a value that does not fit goes back to the saved one.
-    fn commit_plugin_field(&mut self, key: &str, cx: &mut Context<Self>) {
-        let Some(input) = self
-            .settings_page
-            .as_ref()
-            .and_then(|page| page.plugin_fields.get(key))
-            .cloned()
-        else {
-            return;
-        };
-        let Some(setting) = self.plugins.read(cx).setting(key).cloned() else {
-            return;
-        };
-        let current = setting.value(Settings::get(cx));
-        let text = input.read(cx).text().to_string();
-        match setting.parse_text(&text) {
-            Some(value) if value != current => settings::set(cx, key, value),
-            Some(_) => {}
-            None => {
-                let saved = setting.text(&current);
-                input.update(cx, |input, cx| input.set_text(saved, cx));
-                self.notice = Some((
-                    format!("\"{text}\" does not fit {}.", setting.title),
-                    Color::Warning,
-                ));
-                cx.notify();
-            }
-        }
-    }
-
     fn close_settings(&mut self, cx: &mut Context<Self>) {
         if self.settings_page.take().is_some() {
             self.focus_active_chat = true;
@@ -3459,7 +2815,7 @@ impl HubView {
 
     /// Zed-style settings: each row explains a setting and changes it in
     /// place; the JSON file stays the source of truth.
-    fn render_settings_page(&self, page: &SettingsPage, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
         let current = Settings::get(cx).clone();
         let file = cx.global::<settings::SettingsFile>();
@@ -3602,20 +2958,6 @@ impl HubView {
                 .into_any_element()
         };
 
-        // Each plugin with settings gets its own group after the app's own.
-        let mut plugin_rows: Vec<AnyElement> = Vec::new();
-        for (name, settings) in self.plugins.read(cx).settings_sections() {
-            plugin_rows.push(group(name).into_any_element());
-            for setting in settings {
-                let control = self.render_plugin_setting(page, &setting, &current, cx);
-                plugin_rows.push(row(
-                    setting.title.clone(),
-                    setting.description.clone().unwrap_or_default(),
-                    control,
-                ));
-            }
-        }
-
         let error_banner = error.map(|error| {
             h_flex()
                 .mt(px(16.))
@@ -3698,7 +3040,6 @@ impl HubView {
                         }))
                         .into_any_element(),
                     ))
-                    .children(plugin_rows),
             )
             .into_any_element()
     }
@@ -3902,116 +3243,6 @@ impl HubView {
                 cx.notify();
             }))
             .into_any_element()
-    }
-
-    /// The control of one plugin setting: a switch, choices, or a field.
-    fn render_plugin_setting(
-        &self,
-        page: &SettingsPage,
-        setting: &PluginSetting,
-        current: &Settings,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let key = setting.full_key();
-        let value = setting.value(current);
-        match &setting.kind {
-            SettingKind::Boolean => {
-                let on = value.as_bool().unwrap_or(false);
-                div()
-                    .id(ElementId::Name(format!("plugin-setting:{key}").into()))
-                    .w(px(34.))
-                    .h(px(20.))
-                    .p(px(2.))
-                    .flex()
-                    .items_center()
-                    .when(on, |this| this.justify_end())
-                    .border_1()
-                    .cursor_pointer()
-                    .map(|this| {
-                        if on {
-                            this.bg(colors.text_accent).border_color(colors.text_accent)
-                        } else {
-                            this.bg(colors.element_background)
-                                .border_color(colors.border)
-                        }
-                    })
-                    .child(div().size(px(14.)).rounded_full().bg(if on {
-                        colors.editor_background
-                    } else {
-                        colors.icon_muted
-                    }))
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        settings::set(cx, &key, json!(!on));
-                    }))
-                    .into_any_element()
-            }
-            SettingKind::Select(options) => h_flex()
-                .p(px(2.))
-                .gap(px(2.))
-                .border_1()
-                .border_color(colors.border_variant)
-                .bg(colors.element_background)
-                .children(options.iter().enumerate().map(|(index, (option, label))| {
-                    let selected = *option == value;
-                    let key = key.clone();
-                    let option = option.clone();
-                    div()
-                        .id(ElementId::Name(
-                            format!("plugin-setting:{key}:{index}").into(),
-                        ))
-                        .h(ui_px(cx, 24.))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .border_1()
-                        .cursor_pointer()
-                        .when(selected, |this| {
-                            this.bg(colors.elevated_surface_background)
-                                .border_color(colors.border)
-                        })
-                        .when(!selected, |this| {
-                            this.border_color(gpui::transparent_black())
-                                .hover(|style| style.bg(colors.ghost_element_hover))
-                        })
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            settings::set(cx, &key, option.clone());
-                        }))
-                        .child(Label::new(label.clone()).size(LabelSize::Small).color(
-                            if selected {
-                                Color::Default
-                            } else {
-                                Color::Muted
-                            },
-                        ))
-                }))
-                .into_any_element(),
-            SettingKind::Text { .. } | SettingKind::Number { .. } => {
-                let Some(input) = page.plugin_fields.get(&key) else {
-                    return div().into_any_element();
-                };
-                let width = if matches!(setting.kind, SettingKind::Number { .. }) {
-                    px(100.)
-                } else {
-                    px(220.)
-                };
-                let submit_key = key.clone();
-                div()
-                    .w(width)
-                    .border_1()
-                    .border_color(colors.border)
-                    .bg(colors.editor_background)
-                    .key_context(SETTINGS_FIELD_CONTEXT)
-                    .on_action(cx.listener(move |this, _: &crate::chat::Submit, _, cx| {
-                        this.commit_plugin_field(&submit_key, cx)
-                    }))
-                    .on_mouse_down_out(
-                        cx.listener(move |this, _, _, cx| this.commit_plugin_field(&key, cx)),
-                    )
-                    .child(input.clone())
-                    .into_any_element()
-            }
-        }
     }
 
     /// Looks for pi and package updates in the background.
@@ -4592,40 +3823,6 @@ impl HubView {
             breadcrumb
         };
 
-        let plugin_statuses: Vec<AnyElement> = self
-            .plugins
-            .read(cx)
-            .statuses()
-            .iter()
-            .map(|status| {
-                let indicator = if status.busy {
-                    Spinner::new()
-                        .size(IconSize::XSmall)
-                        .color(status.color)
-                        .into_any_element()
-                } else {
-                    Indicator::dot(status.color).into_any_element()
-                };
-                let label = if status.busy {
-                    LoadingLabel::new(status.text.clone())
-                        .size(LabelSize::Small)
-                        .color(status.color)
-                        .into_any_element()
-                } else {
-                    Label::new(status.text.clone())
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .into_any_element()
-                };
-                h_flex()
-                    .flex_none()
-                    .gap(px(6.))
-                    .child(indicator)
-                    .child(label)
-                    .into_any_element()
-            })
-            .collect();
-
         let corners = crate::window_frame::content_corners(window);
         h_flex()
             .id("title-bar")
@@ -4709,7 +3906,6 @@ impl HubView {
                             drag_area
                         }
                     })
-                    .children(plugin_statuses)
                     .children(self.render_update_chip(cx))
                     .child({
                         let expanded = cx.global::<DetailsExpanded>().expanded;
@@ -4991,8 +4187,8 @@ impl Render for HubView {
 
         // Cached: sidebar ticks and hub updates reuse the chat's last frame
         // unless the chat itself was notified.
-        let main = if let Some(page) = &self.settings_page {
-            self.render_settings_page(page, cx)
+        let main = if self.settings_page.is_some() {
+            self.render_settings_page(cx)
         } else {
             match &self.active_chat {
                 Some(chat) => div()
@@ -5015,7 +4211,6 @@ impl Render for HubView {
             .on_action(cx.listener(Self::prompt_add_workspace))
             .on_action(cx.listener(Self::new_chat))
             .on_action(cx.listener(Self::close_active_chat))
-            .on_action(cx.listener(Self::run_plugin_command))
             .on_action(cx.listener(Self::toggle_details))
             .on_action(cx.listener(Self::select_session))
             .on_action(cx.listener(Self::open_settings))

@@ -15,7 +15,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use futures::channel::oneshot;
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 use serde_json::Value;
 
@@ -49,8 +48,6 @@ pub struct AutoUpdater {
     manual: bool,
     /// Version before this launch, when the app was just updated.
     updated_from: Option<String>,
-    /// Plugins waiting for the result of a check (`app.checkUpdates`).
-    waiters: Vec<oneshot::Sender<UpdateStatus>>,
     _poll: Task<()>,
     _check: Task<()>,
 }
@@ -71,7 +68,6 @@ impl AutoUpdater {
                 manual_result: None,
                 manual: false,
                 updated_from: remember_version(),
-                waiters: Vec::new(),
                 _poll: Task::ready(()),
                 _check: Task::ready(()),
             };
@@ -120,21 +116,8 @@ impl AutoUpdater {
         self.pi = Some(version);
     }
 
-    /// A check whose result comes back through the receiver (and shows in
-    /// the window like "Check for Updates…").
-    pub fn check_and_wait(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<UpdateStatus> {
-        let (sender, receiver) = oneshot::channel();
-        self.waiters.push(sender);
-        self.check(true, cx);
-        receiver
-    }
-
-    /// The result of a check someone asked for: the hub shows it once and
-    /// waiting plugins get it.
+    /// The result of a check someone asked for; the hub shows it once.
     fn report(&mut self, status: UpdateStatus, cx: &mut Context<Self>) {
-        for waiter in self.waiters.drain(..) {
-            waiter.send(status.clone()).ok();
-        }
         self.manual_result = Some(status);
         cx.notify();
     }
@@ -239,16 +222,6 @@ impl AutoUpdater {
                 self.manual_result = Some(UpdateStatus::Failed(error));
                 cx.notify();
             }
-        }
-    }
-
-    /// Quits and starts the app again, applying a staged update if there is
-    /// one. Development builds start the same binary again.
-    pub fn restart(&mut self, cx: &mut Context<Self>) {
-        if self.bundle.is_some() && matches!(self.status, UpdateStatus::Ready(_)) {
-            self.restart_to_update(cx);
-        } else {
-            self.relaunch_after_exit(String::new(), cx);
         }
     }
 

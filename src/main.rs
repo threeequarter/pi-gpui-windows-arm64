@@ -18,7 +18,6 @@ mod open_url;
 mod pi;
 mod pi_updates;
 mod platform;
-mod plugins;
 mod process;
 mod project_watcher;
 mod selectable;

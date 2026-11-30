@@ -34,10 +34,5 @@
 			</array>
 		</dict>
 	</array>
-	<!-- macOS checks these in the app that launched a plugin, not in the plugin itself. -->
-	<key>NSMicrophoneUsageDescription</key>
-	<string>A plugin wants to use the microphone, for example to dictate a message.</string>
-	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>A plugin wants to recognize speech, for example to dictate a message.</string>
 </dict>
 </plist>

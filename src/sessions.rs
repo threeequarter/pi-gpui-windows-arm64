@@ -267,7 +267,7 @@ pub fn home_directory() -> Option<PathBuf> {
     std::env::var_os(variable).map(PathBuf::from)
 }
 
-/// The app's own files (settings, projects, plugins): `~/Library/Application
+/// The app's own files (settings, projects): `~/Library/Application
 /// Support/pi-gpui` on macOS, `%APPDATA%\pi-gpui` on Windows,
 /// `$XDG_CONFIG_HOME/pi-gpui` (`~/.config/pi-gpui`) elsewhere.
 pub fn app_data_directory() -> Option<PathBuf> {

@@ -15,7 +15,6 @@ You need pi 1.4 or newer and either a Mac with Xcode or Linux with the build lib
 
 - Read [docs/APP_PRINCIPLES.md](docs/APP_PRINCIPLES.md) and [docs/GPUI_STYLE_GUIDE.md](docs/GPUI_STYLE_GUIDE.md). They explain how the app talks to pi and how views are built.
 - For a bigger change, open an issue first so we agree on the approach.
-- Plugins don't need changes in the app. See [docs/PLUGINS.md](docs/PLUGINS.md) and the [examples](examples/plugins).
 
 ## Pull requests
 

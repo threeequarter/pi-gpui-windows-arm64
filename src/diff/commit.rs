@@ -271,7 +271,7 @@ impl DiffPanel {
             // rebound from out here, so a bubbled Submit becomes a newline.
             .on_action(cx.listener(|this, _: &crate::chat::Submit, _, cx| {
                 this.commit_input
-                    .update(cx, |input, cx| input.insert_text("\n", false, false, cx));
+                    .update(cx, |input, cx| input.insert_text("\n", cx));
             }))
             .on_action(cx.listener(|this, _: &CommitNow, _, cx| this.commit(cx)))
             // The padding around the field focuses it too.

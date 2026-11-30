@@ -1,5 +1,5 @@
-//! Child processes that speak line-delimited JSON over stdio: pi in RPC mode
-//! and app plugins. Blocking I/O runs on dedicated threads; the UI receives
+//! Child processes that speak line-delimited JSON over stdio: pi in RPC mode.
+//! Blocking I/O runs on dedicated threads; the UI receives
 //! [`JsonlMessage`] values through a bounded channel.
 
 use std::collections::VecDeque;

@@ -1,6 +1,8 @@
 # Pi GPUI
 
-A native GUI for the [pi](https://github.com/earendil-works/pi) coding agent, written in Rust with [GPUI](https://www.gpui.rs), the UI framework behind Zed. No Electron, no webview. It runs the pi you already have over RPC, with the same models, extensions, skills and sessions you use in the terminal. For macOS and Linux.
+This is a personal fork of [bytesbay/pi-gpui](https://github.com/bytesbay/pi-gpui), diverged at upstream 0.2.4. It does not maintain compatibility with the original: features are added and removed freely, and upstream changes are not tracked. Windows ARM64 is the primary target; macOS and Linux are best-effort and not verified here. The install and release links below point to the original project — this fork is built from source (see [AGENTS.md](AGENTS.md) for the Windows ARM64 toolchain).
+
+A native GUI for the [pi](https://github.com/earendil-works/pi) coding agent, written in Rust with [GPUI](https://www.gpui.rs), the UI framework behind Zed. No Electron, no webview. It runs the pi you already have over RPC, with the same models, extensions, skills and sessions you use in the terminal. For Windows, macOS and Linux.
 
 The app is 16 MB, its window is up in about 0.4 s, and it uses about 75 MB of memory at idle. Electron clients for pi take 0.5 to 1.1 s and 190 to 430 MB. Measured on an M1 Pro with no projects open, counting each app's own processes ([method and script](docs/BENCHMARKS.md)).
 
@@ -8,11 +10,37 @@ The app is 16 MB, its window is up in about 0.4 s, and it uses about 75 MB of me
 [![Linux x86_64 and arm64](https://img.shields.io/badge/Linux-x86__64%20%C2%B7%20arm64%20(beta)-111?logo=linux&logoColor=white)](#install)
 [![MIT](https://img.shields.io/badge/license-MIT-111)](LICENSE)
 
-[Website](https://pi-gpui.dev) · [Download](https://github.com/bytesbay/pi-gpui/releases/latest) · [Plugins](docs/PLUGINS.md) · [中文](docs/README.zh-CN.md)
+[Download](https://github.com/bytesbay/pi-gpui/releases/latest) · [中文](docs/README.zh-CN.md)
 
 ![Pi GPUI: sessions working in several projects, pi adding retries to a Rust client, and the change in the Changes panel](docs/demo.gif)
 
 <sub>Model replies in this recording are scripted so the take is repeatable. The app, the file edits and the `cargo test` run are real.</sub>
+
+## Fork changes
+
+Since diverging from upstream 0.2.4 (upstream 0.2.5 was merged once, before the fork moved on):
+
+**Added**
+
+- Windows support: native window frame, hidden console windows, embedded app icon. ARM64 is the verified target.
+- A git client in the Changes panel: staging, commit/amend, stash/unstash, branch switching and deletion, fetch/pull/push with rebase-before-push, per-file discard, diff views, and a file tree from git status. Projects may hold nested git repositories.
+- Commit message generation with a choice of model (`commit_message_model`), and a `pin_panel_sizes` setting.
+- File viewer: windowed and movable, image preview, Mermaid diagrams (in the viewer, in Markdown and in PDF export), Markdown-to-PDF export, cross-line selection, reload on disk change, File/Inline/Split diff modes.
+- Files panel operations: create, rename, cut/copy/paste, delete to Trash, open with the default app, multi-select with batch operations, drag-and-drop within the tree and from the system file manager.
+- `@` file completion in the composer; message editing.
+- Extension widgets and displayed messages in the transcript; memory bootstrap cards.
+- MCP server status with reconnect in the sidebar footer.
+- A project watcher: Files and Changes refresh on disk changes and follow the selected project, not the active session.
+- Workspace favorites, UI scaling, window state persistence, a chat scrollbar.
+- Zed's Ayu light/dark theme pair with raised light-theme contrast; a flat, square look (no rounded corners).
+- pi detection without a version gate.
+
+**Removed**
+
+- The plugin system (app plugins, their settings, tool views and prompts) and the website source.
+- The session token totals chip in the composer footer.
+- "Add to message" in the Files panel.
+- The close button on the Settings page (the settings shortcut toggles it instead).
 
 ## Install
 
@@ -26,13 +54,9 @@ Or download `Pi-GPUI-*.zip` from [Releases](https://github.com/bytesbay/pi-gpui/
 
 **Linux** (x86_64 and arm64, beta)
 
-```sh
-curl -fsSL https://pi-gpui.dev/install.sh | sh
-```
+Download `pi-gpui-*-linux-*.tar.gz` from [Releases](https://github.com/bytesbay/pi-gpui/releases) and unpack it yourself. It runs on X11 and Wayland and needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36) and a Vulkan driver. See [Linux](#linux) for what differs from the Mac app.
 
-The [script](site/install.sh) puts the app in `~/.local/pi-gpui.app`, links `~/.local/bin/pi-gpui` and adds a launcher entry. It needs no root. Or unpack `pi-gpui-*-linux-*.tar.gz` from [Releases](https://github.com/bytesbay/pi-gpui/releases) yourself. It runs on X11 and Wayland and needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36) and a Vulkan driver. See [Linux](#linux) for what differs from the Mac app.
-
-On both systems the app updates itself: when a new version is downloaded, "Restart to update" appears in the title bar. Windows isn't supported.
+On macOS and Linux the app updates itself: when a new version is downloaded, "Restart to update" appears in the title bar.
 
 Needs pi 1.4 or newer within pi 1.x. The app finds pi in `PI_EXECUTABLE`, `PATH` or your login shell (so nvm installs work).
 
@@ -44,12 +68,6 @@ pi install npm:pi-gpui
 
 `/gpui` closes that pi and opens the same session in Pi GPUI. Other tools can do the same with a link: `open "pi-gpui://open?workspace=/path/to/project&session=/path/to/session.jsonl"` (the session is optional). On Linux pass the link to the app: `pi-gpui "pi-gpui://open?..."`, or just a folder: `pi-gpui /path/to/project`.
 
-## It runs DOOM
-
-Plugins can draw live views inside tool calls, in any language. [This one](examples/plugins/doom) gives pi a `doom` tool:
-
-![DOOM running inside a pi tool call in Pi GPUI](docs/doom.gif)
-
 ## Features
 
 - Projects and their pi sessions in a sidebar. Every open session runs its own pi, so switching never stops work.
@@ -59,7 +77,6 @@ Plugins can draw live views inside tool calls, in any language. [This one](examp
 - Paste or drop files and images into the message field. They show up as chips in the text (hover an image to preview it) and are sent as paths, like in pi's terminal: a pasted image is saved to `$TMPDIR/pi-clipboard-*.png`, a file gets a temporary link. Images in messages and tool results are shown in the transcript.
 - Fork from any message.
 - Extension questions (`select`, `confirm`, `input`, `editor`) are asked inline in the transcript: pick with a click, digits or arrows, or type your own answer.
-- Plugins in any language: buttons, keybindings and status, tools for pi, and live views inside tool calls. [It runs DOOM](examples/plugins/doom). See [docs/PLUGINS.md](docs/PLUGINS.md).
 - Per-session model and thinking level, without touching pi's defaults.
 - Markdown answers styled after Zed's agent panel, with syntax-highlighted code; all transcript text is selectable.
 - A context ring next to the model: context used and when pi compacts, prompt cache hit rate and expiry, subscription plan limits, and token totals for the session.
@@ -154,7 +171,7 @@ The Linux app is the same code as the Mac app. What differs:
 - The window draws its own frame and buttons where the desktop lets it (GNOME, most Wayland compositors); otherwise the window manager's title bar is used.
 - There is no menu bar. Settings, Check for Updates and Quit are under `…` in the title bar.
 - Shortcuts use `Ctrl` (see [Keys](#keys)); text fields follow the usual Linux keys (`Ctrl+←/→` by word, `Home`/`End`, `Ctrl+Backspace`).
-- Settings, projects and plugins live in `~/.config/pi-gpui` (or `$XDG_CONFIG_HOME/pi-gpui`).
+- Settings and projects live in `~/.config/pi-gpui` (or `$XDG_CONFIG_HOME/pi-gpui`).
 - Deleted sessions go to the Trash through `gio`, `kioclient` or `trash-put`; without any of them nothing is deleted.
 - Only one app runs per user: starting `pi-gpui` again, with a folder or a `pi-gpui://` link, hands it to the running app.
 - A copy that was not installed into a `pi-gpui.app` folder (a distro package, a `cargo build`) does not update itself.
@@ -200,7 +217,7 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" script/bundle.sh
 NOTARY_PROFILE=pi-gpui script/notarize.sh
 ```
 
-Docs: [principles](docs/APP_PRINCIPLES.md), [GPUI practices](docs/GPUI_STYLE_GUIDE.md), [plugins](docs/PLUGINS.md).
+Docs: [principles](docs/APP_PRINCIPLES.md), [GPUI practices](docs/GPUI_STYLE_GUIDE.md).
 
 The app bundles [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono) (SIL Open Font License 1.1, `assets/fonts/OFL.txt`).
 

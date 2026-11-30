@@ -28,10 +28,6 @@ const MAX_VISIBLE_LINES: f32 = 10.;
 /// A compact multi-line field: smaller text, fewer rows, no inner padding.
 const COMPACT_LINE_HEIGHT: f32 = 18.;
 const COMPACT_MAX_VISIBLE_LINES: f32 = 8.;
-/// A masked field wraps its dots up to this many rows, then scrolls.
-const MAX_MASKED_LINES: f32 = 3.;
-/// Shown for every character of a masked field.
-const MASK_CHAR: char = '•';
 const UNDO_LIMIT: usize = 200;
 /// Consecutive typing within this window is undone as one step.
 const UNDO_COALESCE: Duration = Duration::from_millis(1000);
@@ -211,42 +207,9 @@ pub(crate) struct TextLayout {
     pub(crate) line_tops: Vec<Pixels>,
     pub(crate) line_height: Pixels,
     height: Pixels,
-    /// For a masked field: the real text. The shaped lines hold one
-    /// `MASK_CHAR` per character, so offsets are mapped between the two.
-    masked: Option<SharedString>,
 }
 
 impl TextLayout {
-    fn with_mask(mut self, content: SharedString) -> Self {
-        self.masked = Some(content);
-        self
-    }
-
-    /// Text offset → offset in the shaped (displayed) text.
-    fn display_offset(&self, offset: usize) -> usize {
-        match &self.masked {
-            Some(content) => {
-                let offset = offset.min(content.len());
-                content
-                    .get(..offset)
-                    .map_or(0, |prefix| prefix.chars().count())
-                    * MASK_CHAR.len_utf8()
-            }
-            None => offset,
-        }
-    }
-
-    /// Offset in the shaped text → text offset.
-    fn text_offset(&self, offset: usize) -> usize {
-        match &self.masked {
-            Some(content) => content
-                .char_indices()
-                .nth(offset / MASK_CHAR.len_utf8())
-                .map_or(content.len(), |(index, _)| index),
-            None => offset,
-        }
-    }
-
     pub(crate) fn new(lines: Vec<WrappedLine>, line_height: Pixels) -> Self {
         let mut line_starts = Vec::with_capacity(lines.len());
         let mut line_tops = Vec::with_capacity(lines.len());
@@ -263,7 +226,6 @@ impl TextLayout {
             line_tops,
             line_height,
             height: top.max(line_height),
-            masked: None,
         }
     }
 
@@ -275,7 +237,6 @@ impl TextLayout {
     }
 
     pub(crate) fn position_for_offset(&self, offset: usize) -> Point<Pixels> {
-        let offset = self.display_offset(offset);
         let Some(line) = self.lines.get(self.line_for_offset(offset)) else {
             return point(px(0.), px(0.));
         };
@@ -304,7 +265,7 @@ impl TextLayout {
             match line.closest_index_for_position(point(position.x, local_y), self.line_height) {
                 Ok(index) | Err(index) => index,
             };
-        self.text_offset(self.line_starts[index] + local.min(line.len()))
+        self.line_starts[index] + local.min(line.len())
     }
 
     /// Start and end of the visual (wrapped) row containing `offset`.
@@ -321,8 +282,6 @@ pub struct TextInput {
     single_line: bool,
     /// A smaller multi-line field for side panels (see `compact`).
     compact: bool,
-    /// Shows a dot per character (passwords, keys); copy and cut do nothing.
-    masked: bool,
     /// Up and Down go to the parent even in a multi-line field (e.g. while a
     /// completion menu is open).
     vertical_passthrough: bool,
@@ -340,9 +299,6 @@ pub struct TextInput {
     scroll_handle: ScrollHandle,
     /// Bring the cursor into view on the next paint (after edits and moves).
     scroll_to_cursor: bool,
-    /// Text range of the last plugin insertion, so streaming results (e.g.
-    /// dictation) can replace their previous partial text.
-    plugin_insertion: Option<Range<usize>>,
     /// Pasting files and images inserts them as chips (message composer only).
     attachments_enabled: bool,
     /// Every attachment ever added; a chip is its `[label]` token in the text,
@@ -362,7 +318,6 @@ impl TextInput {
             placeholder: placeholder.into(),
             single_line: false,
             compact: false,
-            masked: false,
             vertical_passthrough: false,
             selected_range: 0..0,
             selection_reversed: false,
@@ -376,7 +331,6 @@ impl TextInput {
             last_edit: None,
             scroll_handle: ScrollHandle::new(),
             scroll_to_cursor: false,
-            plugin_insertion: None,
             attachments_enabled: false,
             attachments: Vec::new(),
             chip_bounds: Vec::new(),
@@ -479,7 +433,6 @@ impl TextInput {
         self.record_undo(EditKind::Other);
         self.replace(range, &text);
         self.goal_x = None;
-        self.plugin_insertion = None;
         cx.notify();
     }
 
@@ -532,19 +485,9 @@ impl TextInput {
         cx.notify();
     }
 
-    /// Hides or shows the text of a field holding a secret.
-    pub fn set_masked(&mut self, masked: bool, cx: &mut Context<Self>) {
-        self.masked = masked;
-        cx.notify();
-    }
-
-    pub fn is_masked(&self) -> bool {
-        self.masked
-    }
-
-    /// Multi-line fields wrap; so do masked ones, so a long key stays visible as dots.
+    /// Multi-line fields wrap.
     fn wraps(&self) -> bool {
-        !self.single_line || self.masked
+        !self.single_line
     }
 
     pub fn set_vertical_passthrough(&mut self, passthrough: bool) {
@@ -561,7 +504,6 @@ impl TextInput {
         let end = self.content.len();
         self.select_range(end..end, false);
         self.marked_range = None;
-        self.plugin_insertion = None;
         cx.notify();
     }
 
@@ -575,7 +517,6 @@ impl TextInput {
         self.select_range(0..0, false);
         // An unfinished IME composition refers to the old text; drop it.
         self.marked_range = None;
-        self.plugin_insertion = None;
         cx.notify();
     }
 
@@ -588,47 +529,14 @@ impl TextInput {
     pub fn replace_range(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
         self.record_undo(EditKind::Other);
         self.replace(range, text);
-        self.plugin_insertion = None;
         cx.notify();
     }
 
-    /// Inserts at the cursor, replacing the selection. With `replace_last`,
-    /// replaces the previous plugin insertion instead, as long as the cursor
-    /// still sits right after it (the user has not moved or typed since).
-    pub fn insert_text(
-        &mut self,
-        text: &str,
-        replace_last: bool,
-        space_before: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let range = match &self.plugin_insertion {
-            Some(previous)
-                if replace_last
-                    && previous.end <= self.content.len()
-                    && self.selected_range == (previous.end..previous.end) =>
-            {
-                previous.clone()
-            }
-            _ => self.selected_range.clone(),
-        };
-        let range = self.clamp_range(range);
-        let needs_space = space_before
-            && self.content[..range.start]
-                .chars()
-                .next_back()
-                .is_some_and(|character| !character.is_whitespace());
-        let inserted = if needs_space {
-            format!(" {text}")
-        } else {
-            text.to_string()
-        };
-        // Partial results of one utterance undo together with the utterance.
-        if !replace_last {
-            self.record_undo(EditKind::Other);
-        }
-        let end = self.replace(range.clone(), &inserted);
-        self.plugin_insertion = Some(range.start..end);
+    /// Inserts at the cursor, replacing the selection.
+    pub fn insert_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let range = self.clamp_range(self.selected_range.clone());
+        self.record_undo(EditKind::Other);
+        self.replace(range, text);
         cx.notify();
     }
 
@@ -714,7 +622,6 @@ impl TextInput {
             ..snapshot.selection.end.min(self.content.len());
         self.select_range(selection, false);
         self.marked_range = None;
-        self.plugin_insertion = None;
         self.last_edit = None;
         cx.notify();
     }
@@ -775,7 +682,6 @@ impl TextInput {
         self.record_undo(EditKind::Deletion);
         self.replace(range, "");
         self.goal_x = None;
-        self.plugin_insertion = None;
         cx.notify();
     }
 
@@ -1055,7 +961,6 @@ impl TextInput {
         self.record_undo(EditKind::Other);
         self.replace(self.selected_range.clone(), "\n");
         self.goal_x = None;
-        self.plugin_insertion = None;
         cx.notify();
     }
 
@@ -1089,13 +994,12 @@ impl TextInput {
             self.record_undo(EditKind::Other);
             self.replace(self.selected_range.clone(), &text);
             self.goal_x = None;
-            self.plugin_insertion = None;
             cx.notify();
         }
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.masked {
+        if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -1103,7 +1007,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() && !self.masked {
+        if !self.selected_range.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -1253,8 +1157,6 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Typing by the user ends any streaming plugin insertion.
-        self.plugin_insertion = None;
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -1279,8 +1181,6 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Typing by the user ends any streaming plugin insertion.
-        self.plugin_insertion = None;
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -1359,9 +1259,6 @@ impl TextElement {
                 input.placeholder.clone(),
                 cx.theme().colors.text_placeholder,
             )
-        } else if input.masked {
-            let dots: String = input.content.chars().map(|_| MASK_CHAR).collect();
-            (dots.into(), style.color)
         } else {
             (input.content.clone(), style.color)
         };
@@ -1373,7 +1270,7 @@ impl TextElement {
             underline: None,
             strikethrough: None,
         };
-        let chips = if input.content.is_empty() || input.masked {
+        let chips = if input.content.is_empty() {
             Vec::new()
         } else {
             input.chips()
@@ -1405,7 +1302,7 @@ impl TextElement {
             return (text, runs);
         }
         let runs = match input.marked_range.as_ref() {
-            Some(marked) if !input.content.is_empty() && !input.masked => vec![
+            Some(marked) if !input.content.is_empty() => vec![
                 TextRun {
                     len: marked.start,
                     ..run.clone()
@@ -1511,10 +1408,7 @@ impl Element for TextElement {
                 chips: Vec::new(),
             };
         };
-        let mut layout = TextLayout::new(lines.into_vec(), line_height);
-        if input.masked && !input.content.is_empty() {
-            layout = layout.with_mask(input.content.clone());
-        }
+        let layout = TextLayout::new(lines.into_vec(), line_height);
         let colors = cx.theme().colors.clone();
         let input = self.input.read(cx);
 
@@ -1734,9 +1628,7 @@ impl TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let max_lines = if self.single_line && self.masked {
-            MAX_MASKED_LINES
-        } else if self.single_line {
+        let max_lines = if self.single_line {
             1.
         } else if self.compact {
             COMPACT_MAX_VISIBLE_LINES

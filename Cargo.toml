@@ -21,7 +21,7 @@ two-face = { version = "0.5.2", default-features = false, features = ["syntect-f
 base64 = "0.23.1"
 # Already comes with gpui; local time for message timestamps.
 libc = "0.2"
-# Already comes with gpui; decodes plugin view frames without the async asset cache.
+# Already comes with gpui; decodes images for previews and mermaid rendering.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # Already comes with gpui; canonical paths without the `\\?\` prefix on Windows.
 dunce = "1"

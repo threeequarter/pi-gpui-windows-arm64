@@ -39,7 +39,7 @@ fn linux_binding(keys: &str) -> String {
     if let Some(found) = LINUX_OVERRIDES.iter().find(|entry| entry.0 == keys) {
         return found.1.to_string();
     }
-    // A plugin may ask for `ctrl-cmd-x`; both are Ctrl here.
+    // The app's `cmd-` bindings are Ctrl here; `ctrl-cmd-x` collapses to one Ctrl.
     keys.replace("cmd-", "ctrl-").replace("ctrl-ctrl-", "ctrl-")
 }
 

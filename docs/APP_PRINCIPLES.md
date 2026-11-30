@@ -98,15 +98,10 @@ Extra hub features, such as schedules, a Git panel or remote machines, are discu
 
 GPU rendering alone does not guarantee speed. We measure input latency, frames, memory and behavior on long chats.
 
-## 7. The app is built on plugins
+## 7. Extensions run in pi
 
 - The agent side (tools, agent commands, models, context) is extended by pi extensions and runs in the pi process.
 - When RPC lacks something the app needs from pi (today: moving within the session tree), the app ships its own small pi extension (`extensions/pi-gpui-bridge.ts`) and passes it to its own pi processes with `--extension`. It is not installed and does not affect pi elsewhere.
-- The interface and input (dictation, buttons, status, panels) are extended by app plugins: separate processes in any language, JSON lines over stdio. Specification: [PLUGINS.md](PLUGINS.md).
-- A new interface feature that the core (chat, sessions, projects) does not need is first attempted as a plugin. That way the API is tested by its own authors.
-- A plugin never runs code inside the app: a crashed or hung plugin cannot break the window.
-- Plugins declare the plugin protocol version they speak; plugins for another protocol are not loaded.
-- Plugin commands are visible before the plugin starts: the process starts on first use.
 
 ## 8. Minimal infrastructure of our own
 

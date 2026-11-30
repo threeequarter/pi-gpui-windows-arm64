@@ -72,7 +72,6 @@ icons! {
     Maximize => "maximize",
     ListTree => "list_tree",
     Message => "message",
-    Microphone => "microphone",
     PanelLeft => "panel_left",
     PanelRight => "panel_right",
     Pencil => "pencil",
@@ -92,26 +91,6 @@ icons! {
     Undo => "undo",
     Unstash => "unstash",
     Warning => "warning",
-}
-
-impl IconName {
-    /// Names plugins may use in their manifests (see docs/PLUGINS.md).
-    pub fn from_plugin_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "microphone" => IconName::Microphone,
-            "terminal" => IconName::Terminal,
-            "file" => IconName::File,
-            "sparkle" => IconName::Sparkle,
-            "message" => IconName::Message,
-            "tool" => IconName::Tool,
-            "folder" => IconName::Folder,
-            "refresh" => IconName::Refresh,
-            "check" => IconName::Check,
-            "info" => IconName::Info,
-            "warning" => IconName::Warning,
-            _ => return None,
-        })
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
