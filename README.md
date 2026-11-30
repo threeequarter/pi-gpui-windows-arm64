@@ -1,8 +1,6 @@
 # Pi GPUI
 
-This is a personal fork of [bytesbay/pi-gpui](https://github.com/bytesbay/pi-gpui), diverged at upstream 0.2.5. It does not maintain compatibility with the original: features are added and removed freely, and upstream changes are not tracked. Windows ARM64 is the primary target; macOS and Linux are not verified here. The install and release links below point to the original project — this fork is built from source.
-
-A native GUI for the [pi](https://github.com/earendil-works/pi) coding agent, written in Rust with [GPUI](https://www.gpui.rs), the UI framework behind Zed. No Electron, no webview. It runs the pi you already have over RPC, with the same models, extensions, skills and sessions you use in the terminal. For Windows, macOS and Linux.
+This is a personal fork of [bytesbay/pi-gpui](https://github.com/bytesbay/pi-gpui), diverged at upstream 0.2.5. It does not maintain compatibility with the original: features are added and removed freely, and upstream changes are not tracked. Windows ARM64 is the primary target; macOS and Linux are not verified here.
 
 [![MIT](https://img.shields.io/badge/license-MIT-111)](LICENSE)
 
