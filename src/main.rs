@@ -26,6 +26,7 @@ mod settings;
 #[cfg(not(target_os = "macos"))]
 mod single_instance;
 mod text_input;
+mod tray;
 mod ui;
 mod updater;
 mod window_frame;
@@ -130,6 +131,7 @@ fn main() {
         #[cfg(windows)]
         cx.on_app_quit(|_| {
             single_instance::release();
+            tray::shutdown();
             async {}
         })
         .detach();
@@ -154,9 +156,20 @@ fn main() {
                 None,
             ),
         };
+        let (start_minimized, start_hidden) = {
+            let settings = settings::Settings::get(cx);
+            (
+                settings.start_minimized,
+                settings.start_minimized
+                    && cfg!(windows)
+                    && (settings.minimize_to_tray || settings.close_to_tray),
+            )
+        };
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
             display_id,
+            show: !start_hidden,
+            focus: !start_minimized,
             // Draw our own title bar; macOS keeps the traffic lights.
             titlebar: Some(TitlebarOptions {
                 title: Some("Pi GPUI".into()),
@@ -182,6 +195,8 @@ fn main() {
             }
         };
 
+        tray::init(cx, window.into(), start_hidden);
+
         // Only the hub window persists its bounds; a file viewer window
         // always opens centered on the hub's display.
         cx.on_action(move |_: &Quit, cx| {
@@ -193,6 +208,13 @@ fn main() {
 
         let focused = window.update(cx, |view, window, cx| {
             window_state::track(window, cx);
+            if start_hidden {
+                return;
+            }
+            if start_minimized {
+                window.minimize_window();
+                return;
+            }
             window.focus(&view.focus_handle(cx));
             cx.activate(true);
         });
@@ -207,7 +229,11 @@ fn main() {
                     for url in urls.iter().filter(|url| url.as_str() != "activate") {
                         view.open_url(url, cx);
                     }
-                    window.activate_window();
+                    if tray::is_hidden() {
+                        tray::restore(window);
+                    } else {
+                        window.activate_window();
+                    }
                 });
                 if opened.is_err() {
                     break;

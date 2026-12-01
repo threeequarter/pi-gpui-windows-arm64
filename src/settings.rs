@@ -66,6 +66,21 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // Keep the side panels at their current width: they can be opened and
   // closed, but not dragged wider or narrower.
   "pin_panel_sizes": false,
+
+  // Start with the window minimized: hidden in the notification area when
+  // a tray option is on, otherwise minimized to the taskbar.
+  "start_minimized": false,
+
+  // Windows: start Pi GPUI when you sign in.
+  "start_on_login": false,
+
+  // Windows: minimizing hides the window to the notification area (tray)
+  // instead of the taskbar.
+  "minimize_to_tray": false,
+
+  // Windows: closing the window keeps the app running in the notification
+  // area, without a taskbar button; minimizing hides there too. Quit exits.
+  "close_to_tray": false,
 }
 "#;
 
@@ -82,6 +97,14 @@ pub struct Settings {
     pub commit_message_model: Option<SharedString>,
     /// Side panels keep their width; they only open and close.
     pub pin_panel_sizes: bool,
+    /// Start with the window minimized, hidden to the tray when it is on.
+    pub start_minimized: bool,
+    /// Windows: launch when the user signs in.
+    pub start_on_login: bool,
+    /// Windows: minimizing hides the window to the notification area.
+    pub minimize_to_tray: bool,
+    /// Windows: closing the window keeps the app in the notification area.
+    pub close_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -96,6 +119,10 @@ impl Default for Settings {
             commit_message_instructions: DEFAULT_COMMIT_MESSAGE_INSTRUCTIONS.into(),
             commit_message_model: Some(DEFAULT_COMMIT_MESSAGE_MODEL.into()),
             pin_panel_sizes: false,
+            start_minimized: false,
+            start_on_login: false,
+            minimize_to_tray: false,
+            close_to_tray: false,
         }
     }
 }
@@ -153,6 +180,10 @@ impl Settings {
                 None => defaults.commit_message_model,
             },
             pin_panel_sizes: value["pin_panel_sizes"].as_bool().unwrap_or(false),
+            start_minimized: value["start_minimized"].as_bool().unwrap_or(false),
+            start_on_login: value["start_on_login"].as_bool().unwrap_or(false),
+            minimize_to_tray: value["minimize_to_tray"].as_bool().unwrap_or(false),
+            close_to_tray: value["close_to_tray"].as_bool().unwrap_or(false),
         }
     }
 
@@ -345,6 +376,7 @@ fn reload_if_changed(cx: &mut App) {
             let theme_changed = Settings::get(cx).theme != settings.theme;
             if *Settings::get(cx) != settings {
                 cx.set_global(settings);
+                crate::tray::apply(cx);
                 if theme_changed {
                     apply_theme(cx);
                 }
@@ -615,12 +647,27 @@ mod tests {
     }
 
     #[test]
+    fn tray_and_startup_settings_parse() {
+        let settings = parse(
+            r#"{ "start_minimized": true, "start_on_login": true, "minimize_to_tray": true, "close_to_tray": true }"#,
+        )
+        .unwrap();
+        assert!(settings.start_minimized);
+        assert!(settings.start_on_login);
+        assert!(settings.minimize_to_tray);
+        assert!(settings.close_to_tray);
+    }
+
+    #[test]
     fn invalid_values_fall_back_one_by_one() {
-        let settings =
-            parse(r#"{ "theme": 7, "agent_font_size": 16, "buffer_font_size": "big" }"#).unwrap();
+        let settings = parse(
+            r#"{ "theme": 7, "agent_font_size": 16, "buffer_font_size": "big", "minimize_to_tray": "yes" }"#,
+        )
+        .unwrap();
         assert_eq!(settings.theme, THEME_SYSTEM);
         assert_eq!(settings.agent_font_size, 16.);
         assert_eq!(settings.buffer_font_size, 12.);
+        assert!(!settings.minimize_to_tray);
         assert!(parse("{ broken").is_err());
     }
 

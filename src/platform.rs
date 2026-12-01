@@ -163,6 +163,13 @@ pub fn toggle_maximized(window: &Window) {
 pub struct NativeWindow(isize);
 
 #[cfg(windows)]
+impl NativeWindow {
+    pub fn hwnd(&self) -> isize {
+        self.0
+    }
+}
+
+#[cfg(windows)]
 pub fn native_window(window: &Window) -> Option<NativeWindow> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 

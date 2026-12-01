@@ -2588,12 +2588,14 @@ impl HubView {
                     pi::CheckError::VersionUnreadable { .. } => "pi did not start",
                 };
                 footer.child(
-                    h_flex().gap(px(6.)).child(Indicator::dot(Color::Error)).child(
-                        div()
-                            .relative()
-                            .top(px(-1.))
-                            .child(Label::new(label).size(LabelSize::Small).color(Color::Muted)),
-                    ),
+                    h_flex()
+                        .gap(px(6.))
+                        .child(Indicator::dot(Color::Error))
+                        .child(
+                            div().relative().top(px(-1.)).child(
+                                Label::new(label).size(LabelSize::Small).color(Color::Muted),
+                            ),
+                        ),
                 )
             }
         }
@@ -2958,6 +2960,25 @@ impl HubView {
                 .into_any_element()
         };
 
+        let toggle = |key: &'static str,
+                      value: bool,
+                      read: fn(&Settings) -> bool,
+                      cx: &mut Context<Self>| {
+            Checkbox::new(
+                key,
+                if value {
+                    ToggleState::Selected
+                } else {
+                    ToggleState::Unselected
+                },
+            )
+            .on_click(cx.listener(move |_, _, _, cx| {
+                let on = read(Settings::get(cx));
+                settings::set(cx, key, json!(!on));
+            }))
+            .into_any_element()
+        };
+
         let error_banner = error.map(|error| {
             h_flex()
                 .mt(px(16.))
@@ -3040,6 +3061,49 @@ impl HubView {
                         }))
                         .into_any_element(),
                     ))
+                    .child(group("Window".into()))
+                    .child(row(
+                        "Start minimized".into(),
+                        "Start with the window minimized instead of showing it on screen.".into(),
+                        toggle(
+                            "start_minimized",
+                            current.start_minimized,
+                            |settings| settings.start_minimized,
+                            cx,
+                        ),
+                    ))
+                    .when(cfg!(windows), |this| {
+                        this.child(row(
+                            "Start on Windows login".into(),
+                            "Launch Pi GPUI when you sign in to Windows.".into(),
+                            toggle(
+                                "start_on_login",
+                                current.start_on_login,
+                                |settings| settings.start_on_login,
+                                cx,
+                            ),
+                        ))
+                        .child(row(
+                            "Minimize to tray".into(),
+                            "Minimizing hides the window to the notification area instead of the taskbar.".into(),
+                            toggle(
+                                "minimize_to_tray",
+                                current.minimize_to_tray,
+                                |settings| settings.minimize_to_tray,
+                                cx,
+                            ),
+                        ))
+                        .child(row(
+                            "Close to tray".into(),
+                            "Closing the window keeps the app in the notification area without a taskbar button; minimizing hides there too. Quit exits.".into(),
+                            toggle(
+                                "close_to_tray",
+                                current.close_to_tray,
+                                |settings| settings.close_to_tray,
+                                cx,
+                            ),
+                        ))
+                    })
             )
             .into_any_element()
     }
@@ -3946,7 +4010,11 @@ impl HubView {
                     })
                     .children(render_window_controls(window, |window, cx| {
                         crate::window_state::save_now(window, cx);
-                        window.remove_window();
+                        if crate::tray::close_to_tray() {
+                            crate::tray::hide(window);
+                        } else {
+                            window.remove_window();
+                        }
                     })),
             )
     }
@@ -4244,7 +4312,7 @@ impl Render for HubView {
                     }
                 }),
             )
-            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(|_: &Minimize, window, _| crate::tray::minimize(window))
             .on_action(|_: &Zoom, window, _| platform::toggle_maximized(window))
             .on_action(|_: &ToggleFullScreen, window, _| window.toggle_fullscreen())
             .on_modifiers_changed(cx.listener(|this, event: &ModifiersChangedEvent, _, cx| {
@@ -4330,7 +4398,7 @@ pub(crate) fn render_window_controls(
                 this.child(
                     IconButton::new("window-minimize", IconName::Dash)
                         .tooltip(Tooltip::text("Minimize"))
-                        .on_click(|_, window, _| window.minimize_window()),
+                        .on_click(|_, window, _| crate::tray::minimize(window)),
                 )
             })
             .when(controls.maximize, |this| {
