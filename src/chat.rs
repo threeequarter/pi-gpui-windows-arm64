@@ -3457,14 +3457,14 @@ impl ChatView {
         let has_text = !self.composer.read(cx).text().trim().is_empty();
 
         // Fixed height, so the list does not jump when activity appears.
-        let activity_line =
-            h_flex()
-                .h(ui_px(cx, 22.))
-                .gap(px(6.))
-                .when_some(self.activity(), |this, activity| {
-                    this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
-                        .child(LoadingLabel::new(activity).size(LabelSize::Small))
-                });
+        let activity_line = h_flex()
+            .flex_none()
+            .h(ui_px(cx, 22.))
+            .gap(px(6.))
+            .when_some(self.activity(), |this, activity| {
+                this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
+                    .child(LoadingLabel::new(activity).size(LabelSize::Small))
+            });
 
         let send_tooltip = if self.running {
             "Steer the run"
@@ -3507,7 +3507,8 @@ impl ChatView {
             .flex_none()
             .w_full()
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
             .px(px(20.))
             .pt(px(top_padding))
             .pb(px(14.))
