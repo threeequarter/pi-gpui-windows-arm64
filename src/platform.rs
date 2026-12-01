@@ -181,6 +181,65 @@ pub fn native_window(window: &Window) -> Option<NativeWindow> {
     Some(NativeWindow(win32.hwnd.get()))
 }
 
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct ScreenRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct MonitorInfo {
+    size: u32,
+    _monitor: ScreenRect,
+    work: ScreenRect,
+    _flags: u32,
+}
+
+#[cfg(windows)]
+const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+#[cfg(windows)]
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn MonitorFromRect(rect: *const ScreenRect, flags: u32) -> isize;
+    fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+    fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+}
+
+#[cfg(windows)]
+fn monitor_work_area(monitor: isize) -> Option<ScreenRect> {
+    let mut info = MonitorInfo {
+        size: std::mem::size_of::<MonitorInfo>() as u32,
+        ..MonitorInfo::default()
+    };
+    // SAFETY: the output is a writable MONITORINFO with its size initialized.
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.work)
+}
+
+#[cfg(windows)]
+pub(crate) fn constrain_to_monitor_work_area(rect: &mut ScreenRect) {
+    // SAFETY: rect is a valid screen RECT, including on secondary monitors.
+    let monitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
+    let Some(work) = monitor_work_area(monitor) else {
+        return;
+    };
+    let clipped = ScreenRect {
+        left: rect.left.max(work.left),
+        top: rect.top.max(work.top),
+        right: rect.right.min(work.right),
+        bottom: rect.bottom.min(work.bottom),
+    };
+    if clipped.left < clipped.right && clipped.top < clipped.bottom {
+        *rect = clipped;
+    }
+}
+
 /// Centers `window` on the work area of the monitor `anchor` is on, `size`
 /// logical pixels large but never larger than that work area.
 ///
@@ -199,26 +258,8 @@ pub fn center_on_monitor_of(
     anchor: NativeWindow,
     size: gpui::Size<gpui::Pixels>,
 ) {
-    #[repr(C)]
-    #[derive(Default)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-    #[repr(C)]
-    #[derive(Default)]
-    struct MonitorInfo {
-        size: u32,
-        _monitor: Rect,
-        work: Rect,
-        _flags: u32,
-    }
     #[link(name = "user32")]
     unsafe extern "system" {
-        fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
-        fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
         fn GetDpiForWindow(hwnd: isize) -> u32;
         fn SetWindowPos(
             hwnd: isize,
@@ -230,29 +271,23 @@ pub fn center_on_monitor_of(
             flags: u32,
         ) -> i32;
     }
-    const MONITOR_DEFAULTTONEAREST: u32 = 2;
     const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const DEFAULT_DPI: f32 = 96.;
 
     // SAFETY: both handles are gpui's live windows; the calls only read
-    // monitor data into valid locals and move `window`.
+    // monitor data and move `window`.
     unsafe {
         let monitor = MonitorFromWindow(anchor.0, MONITOR_DEFAULTTONEAREST);
-        let mut info = MonitorInfo {
-            size: std::mem::size_of::<MonitorInfo>() as u32,
-            ..MonitorInfo::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info) == 0 {
+        let Some(work) = monitor_work_area(monitor) else {
             return;
-        }
+        };
         // 0 when the hub window is already gone.
         let dpi = GetDpiForWindow(anchor.0);
         if dpi == 0 {
             return;
         }
         let scale = dpi as f32 / DEFAULT_DPI;
-        let work = info.work;
         let width = ((f32::from(size.width) * scale) as i32).min(work.right - work.left);
         let height = ((f32::from(size.height) * scale) as i32).min(work.bottom - work.top);
         let x = work.left + (work.right - work.left - width) / 2;

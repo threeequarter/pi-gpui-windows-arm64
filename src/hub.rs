@@ -2995,15 +2995,15 @@ impl HubView {
                 )
         });
 
-        div()
+        v_flex()
             .id("settings-page")
             .flex_1()
             .min_h(px(0.))
             .overflow_y_scroll()
-            .flex()
-            .justify_center()
+            .items_center()
             .child(
                 v_flex()
+                    .flex_none()
                     .w_full()
                     .max_w(px(720.))
                     .px(px(32.))

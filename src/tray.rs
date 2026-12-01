@@ -70,7 +70,13 @@ const SW_RESTORE: i32 = 9;
 #[cfg(windows)]
 const GWLP_WNDPROC: i32 = -4;
 #[cfg(windows)]
+const GWL_STYLE: i32 = -16;
+#[cfg(windows)]
 const GWL_EXSTYLE: i32 = -20;
+#[cfg(windows)]
+const WS_MAXIMIZE: u32 = 0x0100_0000;
+#[cfg(windows)]
+const WS_THICKFRAME: u32 = 0x0004_0000;
 #[cfg(windows)]
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 #[cfg(windows)]
@@ -87,6 +93,8 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 #[cfg(windows)]
 const WM_NULL: u32 = 0x0000;
+#[cfg(windows)]
+const WM_NCCALCSIZE: u32 = 0x0083;
 #[cfg(windows)]
 const WM_LBUTTONUP: u32 = 0x0202;
 #[cfg(windows)]
@@ -603,8 +611,7 @@ fn post(hwnd: isize, message: u32) {
     unsafe { PostMessageW(hwnd, message, 0, 0) };
 }
 
-/// Intercepts native minimize commands (the system menu, Win+M) so they hide
-/// to the tray too; every other message goes to gpui's own procedure.
+/// Handles native tray behavior around gpui's window procedure.
 #[cfg(windows)]
 fn install_subclass(hwnd: isize) {
     // SAFETY: subclasses gpui's live window; the previous procedure is kept
@@ -642,7 +649,7 @@ unsafe extern "system" fn subclass_proc(
         return 0;
     }
     // SAFETY: the procedure gpui installed, kept when subclassing.
-    unsafe {
+    let result = unsafe {
         CallWindowProcW(
             ORIGINAL_PROC.load(Ordering::Relaxed),
             hwnd,
@@ -650,7 +657,21 @@ unsafe extern "system" fn subclass_proc(
             wparam,
             lparam,
         )
+    };
+    if msg == WM_NCCALCSIZE && wparam != 0 && lparam != 0 && result == 0 {
+        // The tray style can leave the maximized outer bounds behind the
+        // taskbar. GPUI removes the thick frame in fullscreen; leave it alone.
+        let maximized_frame = WS_MAXIMIZE | WS_THICKFRAME;
+        // SAFETY: hwnd is the live hub window.
+        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+        if style & maximized_frame == maximized_frame {
+            // SAFETY: the first field of NCCALCSIZE_PARAMS starts with GPUI's
+            // new client RECT in screen pixels.
+            let client = unsafe { &mut *(lparam as *mut platform::ScreenRect) };
+            platform::constrain_to_monitor_work_area(client);
+        }
     }
+    result
 }
 
 /// While close-to-tray is on the window lives in the notification area only:

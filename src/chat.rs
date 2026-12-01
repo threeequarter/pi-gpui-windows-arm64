@@ -3456,15 +3456,22 @@ impl ChatView {
             (!mention_matches.is_empty()).then(|| self.render_mention_menu(mention_matches, cx));
         let has_text = !self.composer.read(cx).text().trim().is_empty();
 
-        // Fixed height, so the list does not jump when activity appears.
-        let activity_line = h_flex()
+        let activity_height = ui_px(cx, 22.);
+        let activity_line = div()
+            .relative()
             .flex_none()
-            .h(ui_px(cx, 22.))
-            .gap(px(6.))
-            .when_some(self.activity(), |this, activity| {
-                this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
-                    .child(LoadingLabel::new(activity).size(LabelSize::Small))
-            });
+            .h(activity_height)
+            .min_h(activity_height)
+            .child(
+                h_flex()
+                    .absolute()
+                    .inset_0()
+                    .gap(px(6.))
+                    .when_some(self.activity(), |this, activity| {
+                        this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
+                            .child(LoadingLabel::new(activity).size(LabelSize::Small))
+                    }),
+            );
 
         let send_tooltip = if self.running {
             "Steer the run"
@@ -3627,6 +3634,7 @@ impl Render for ChatView {
             };
             div()
                 .flex_1()
+                .min_h(px(0.))
                 .flex()
                 .items_center()
                 .justify_center()
@@ -3642,7 +3650,8 @@ impl Render for ChatView {
                         self.list_state.clone(),
                         cx.processor(|this, index, window, cx| this.render_row(index, window, cx)),
                     )
-                    .size_full(),
+                    .absolute()
+                    .inset_0(),
                 )
                 .child(self.render_scroll_probe(cx))
                 .children(self.render_scrollbar(cx))
