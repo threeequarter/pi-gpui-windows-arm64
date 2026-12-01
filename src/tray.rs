@@ -151,6 +151,7 @@ unsafe extern "system" {
     fn ShowWindowAsync(hwnd: isize, command: i32) -> i32;
     fn IsIconic(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
+    fn GetForegroundWindow() -> isize;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn SetWindowPos(
@@ -582,11 +583,13 @@ fn hide_if_wanted(window: &Window) {
 #[cfg(windows)]
 fn toggle(window: &Window) {
     let hwnd = WINDOW.load(Ordering::Relaxed);
-    // SAFETY: reads the show state of gpui's live window.
-    let visible = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
-    if visible {
+    // SAFETY: reads the foreground window; the tray does not take foreground
+    // on a click, so this is the window the person was last using.
+    let foreground = unsafe { GetForegroundWindow() } == hwnd;
+    if foreground {
         hide_if_wanted(window);
     } else {
+        // Hidden, minimized or behind other windows: come to the front.
         restore(window);
     }
 }
