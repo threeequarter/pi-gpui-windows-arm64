@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Orderin
 use futures::StreamExt as _;
 
 #[cfg(windows)]
-use crate::{platform, settings::Settings, window_state};
+use crate::{hub::TITLE_BAR_HEIGHT, platform, settings::Settings, window_state};
 
 #[cfg(windows)]
 mod badge;
@@ -67,6 +67,10 @@ const WM_TRAY_EXIT: u32 = WM_APP + 3;
 const WM_TRAY_TASKBAR: u32 = WM_APP + 4;
 #[cfg(windows)]
 const WM_TRAY_CHECK_PLACEMENT: u32 = WM_APP + 5;
+#[cfg(windows)]
+const PLACEMENT_TIMER: usize = WM_APP as usize + 5;
+#[cfg(windows)]
+const PLACEMENT_DELAY_MS: u32 = 500;
 
 #[cfg(windows)]
 const SW_HIDE: i32 = 0;
@@ -80,10 +84,6 @@ const GWLP_WNDPROC: i32 = -4;
 const GWL_STYLE: i32 = -16;
 #[cfg(windows)]
 const GWL_EXSTYLE: i32 = -20;
-#[cfg(windows)]
-const WS_MAXIMIZE: u32 = 0x0100_0000;
-#[cfg(windows)]
-const WS_THICKFRAME: u32 = 0x0004_0000;
 #[cfg(windows)]
 const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 #[cfg(windows)]
@@ -113,7 +113,17 @@ const WM_RBUTTONUP: u32 = 0x0205;
 #[cfg(windows)]
 const WM_SYSCOMMAND: u32 = 0x0112;
 #[cfg(windows)]
+const WM_TIMER: u32 = 0x0113;
+#[cfg(windows)]
+const WM_DEVICECHANGE: u32 = 0x0219;
+#[cfg(windows)]
+const DBT_DEVNODES_CHANGED: usize = 0x0007;
+#[cfg(windows)]
+const DBT_CONFIGCHANGED: usize = 0x0018;
+#[cfg(windows)]
 const SC_MINIMIZE: usize = 0xF020;
+#[cfg(windows)]
+const SC_RESTORE: usize = 0xF120;
 #[cfg(windows)]
 const CS_DBLCLKS: u32 = 0x0008;
 #[cfg(windows)]
@@ -171,8 +181,8 @@ unsafe extern "system" {
     fn IsIconic(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn GetForegroundWindow() -> isize;
-    fn GetWindowPlacement(hwnd: isize, placement: *mut WindowPlacement) -> i32;
-    fn SetWindowPlacement(hwnd: isize, placement: *const WindowPlacement) -> i32;
+    fn SetTimer(hwnd: isize, id: usize, delay: u32, callback: Option<TimerProc>) -> usize;
+    fn KillTimer(hwnd: isize, id: usize) -> i32;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn SetWindowPos(
@@ -303,16 +313,7 @@ struct CursorPoint {
 }
 
 #[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct WindowPlacement {
-    length: u32,
-    flags: u32,
-    show_cmd: u32,
-    min_position: CursorPoint,
-    max_position: CursorPoint,
-    normal_position: platform::ScreenRect,
-}
+type TimerProc = unsafe extern "system" fn(isize, u32, usize, u32);
 
 #[cfg(windows)]
 #[repr(C)]
@@ -575,7 +576,7 @@ pub fn restore(window: &Window) {
         window.activate_window();
         // SAFETY: gpui's live window handle; a posted show command.
         unsafe { ShowWindowAsync(hwnd, SW_SHOW) };
-        post(hwnd, WM_TRAY_CHECK_PLACEMENT);
+        schedule_placement_check(hwnd);
         return;
     }
     let command = if unsafe { IsIconic(hwnd) } != 0 {
@@ -589,7 +590,7 @@ pub fn restore(window: &Window) {
         HIDDEN.store(false, Ordering::Relaxed);
     }
     window.activate_window();
-    post(hwnd, WM_TRAY_CHECK_PLACEMENT);
+    schedule_placement_check(hwnd);
 }
 
 #[cfg(not(windows))]
@@ -670,6 +671,12 @@ unsafe extern "system" fn subclass_proc(
         sync_taskbar_style(hwnd);
         return 0;
     }
+    if msg == WM_TIMER && wparam == PLACEMENT_TIMER {
+        // SAFETY: cancels the one-shot check on the hub's own window.
+        unsafe { KillTimer(hwnd, PLACEMENT_TIMER) };
+        recover_offscreen_window(hwnd);
+        return 0;
+    }
     if msg == WM_TRAY_CHECK_PLACEMENT {
         recover_offscreen_window(hwnd);
         return 0;
@@ -680,9 +687,16 @@ unsafe extern "system" fn subclass_proc(
             // tray and check the placement when the user restores it.
             return 0;
         }
-        if ICON_WANTED.load(Ordering::Relaxed) {
-            post(hwnd, WM_TRAY_CHECK_PLACEMENT);
+        schedule_placement_check(hwnd);
+    }
+    if msg == WM_DEVICECHANGE && matches!(wparam, DBT_DEVNODES_CHANGED | DBT_CONFIGCHANGED) {
+        if !HIDDEN.load(Ordering::Relaxed) {
+            schedule_placement_check(hwnd);
         }
+        return 1;
+    }
+    if msg == WM_SYSCOMMAND && wparam & 0xFFF0 == SC_RESTORE {
+        schedule_placement_check(hwnd);
     }
     if msg == WM_SYSCOMMAND
         && wparam & 0xFFF0 == SC_MINIMIZE
@@ -709,7 +723,7 @@ unsafe extern "system" fn subclass_proc(
     if msg == WM_NCCALCSIZE && wparam != 0 && lparam != 0 && result == 0 {
         // The tray style can leave the maximized outer bounds behind the
         // taskbar. GPUI removes the thick frame in fullscreen; leave it alone.
-        let maximized_frame = WS_MAXIMIZE | WS_THICKFRAME;
+        let maximized_frame = platform::WS_MAXIMIZE | platform::WS_THICKFRAME;
         // SAFETY: hwnd is the live hub window.
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
         if style & maximized_frame == maximized_frame {
@@ -723,32 +737,26 @@ unsafe extern "system" fn subclass_proc(
 }
 
 #[cfg(windows)]
+fn schedule_placement_check(hwnd: isize) {
+    // Repeated topology notifications reset the timer so Windows and GPUI can
+    // finish repositioning before the queued WM_TIMER runs.
+    // SAFETY: hwnd is the live hub window, on its owning thread.
+    if unsafe { SetTimer(hwnd, PLACEMENT_TIMER, PLACEMENT_DELAY_MS, None) } == 0 {
+        post(hwnd, WM_TRAY_CHECK_PLACEMENT);
+    }
+}
+
+#[cfg(windows)]
 fn recover_offscreen_window(hwnd: isize) {
-    // The check runs in a posted window message, after showing the hub and
-    // outside GPUI updates. Do not show a window that is hidden or minimized.
-    // SAFETY: hwnd is the live hub window and placement has the Win32 layout.
-    unsafe {
-        if HIDDEN.load(Ordering::Relaxed)
-            || IsWindowVisible(hwnd) == 0
-            || IsIconic(hwnd) != 0
-            || !platform::window_is_offscreen(hwnd)
-        {
-            return;
-        }
-        let mut placement = WindowPlacement {
-            length: std::mem::size_of::<WindowPlacement>() as u32,
-            ..WindowPlacement::default()
-        };
-        // Windows adjusts a completely off-screen WINDOWPLACEMENT to fit the
-        // current monitors without mixing workspace and screen coordinates.
-        if GetWindowPlacement(hwnd, &mut placement) == 0
-            || SetWindowPlacement(hwnd, &placement) == 0
-        {
-            eprintln!(
-                "pi-gpui: could not recover the off-screen window: {}",
-                std::io::Error::last_os_error()
-            );
-        }
+    // SAFETY: these queries use the live hub handle. Hidden or minimized
+    // windows stay put until they are shown again.
+    if HIDDEN.load(Ordering::Relaxed)
+        || unsafe { IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 }
+    {
+        return;
+    }
+    if let Err(error) = platform::recover_offscreen_window(hwnd, TITLE_BAR_HEIGHT) {
+        eprintln!("pi-gpui: could not recover the off-screen window: {error}");
     }
 }
 

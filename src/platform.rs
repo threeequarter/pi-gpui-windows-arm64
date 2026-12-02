@@ -192,48 +192,176 @@ pub(crate) struct ScreenRect {
 }
 
 #[cfg(windows)]
+impl ScreenRect {
+    fn width(&self) -> i32 {
+        self.right - self.left
+    }
+
+    fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+
+    fn fit_centered(&self, width: i32, height: i32) -> Self {
+        let width = width.min(self.width());
+        let height = height.min(self.height());
+        let left = self.left + (self.width() - width) / 2;
+        let top = self.top + (self.height() - height) / 2;
+        Self {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+}
+
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Default)]
 struct MonitorInfo {
     size: u32,
-    _monitor: ScreenRect,
+    monitor: ScreenRect,
     work: ScreenRect,
     _flags: u32,
 }
 
 #[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct WindowInfo {
+    size: u32,
+    window: ScreenRect,
+    client: ScreenRect,
+    style: u32,
+    _ex_style: u32,
+    _status: u32,
+    _border_width: u32,
+    _border_height: u32,
+    _window_type: u16,
+    _creator_version: u16,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct ScreenPoint {
+    x: i32,
+    y: i32,
+}
+
+#[cfg(windows)]
+const MONITOR_DEFAULTTONULL: u32 = 0;
+#[cfg(windows)]
+const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+#[cfg(windows)]
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
+#[cfg(windows)]
+pub(crate) const WS_MAXIMIZE: u32 = 0x0100_0000;
+#[cfg(windows)]
+pub(crate) const WS_THICKFRAME: u32 = 0x0004_0000;
+#[cfg(windows)]
+const SWP_NOZORDER: u32 = 0x0004;
+#[cfg(windows)]
+const SWP_NOACTIVATE: u32 = 0x0010;
+#[cfg(windows)]
+const DEFAULT_DPI: f32 = 96.;
 
 #[cfg(windows)]
 #[link(name = "user32")]
 unsafe extern "system" {
+    fn MonitorFromPoint(point: ScreenPoint, flags: u32) -> isize;
     fn MonitorFromRect(rect: *const ScreenRect, flags: u32) -> isize;
     fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
     fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
+    fn GetWindowInfo(hwnd: isize, info: *mut WindowInfo) -> i32;
+    fn GetDpiForWindow(hwnd: isize) -> u32;
+    fn SetWindowPos(
+        hwnd: isize,
+        after: isize,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        flags: u32,
+    ) -> i32;
 }
 
 #[cfg(windows)]
-fn monitor_work_area(monitor: isize) -> Option<ScreenRect> {
+fn monitor_info(monitor: isize) -> Option<MonitorInfo> {
     let mut info = MonitorInfo {
         size: std::mem::size_of::<MonitorInfo>() as u32,
         ..MonitorInfo::default()
     };
     // SAFETY: the output is a writable MONITORINFO with its size initialized.
-    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info.work)
+    (unsafe { GetMonitorInfoW(monitor, &mut info) } != 0).then_some(info)
+}
+
+/// Repositions the hub without focusing it. Call it outside gpui updates.
+#[cfg(windows)]
+pub(crate) fn recover_offscreen_window(hwnd: isize, title_bar_height: f32) -> std::io::Result<()> {
+    let mut info = WindowInfo {
+        size: std::mem::size_of::<WindowInfo>() as u32,
+        ..WindowInfo::default()
+    };
+    // SAFETY: hwnd is the live hub window and the output has WINDOWINFO layout.
+    let dpi = unsafe { GetDpiForWindow(hwnd) };
+    if unsafe { GetWindowInfo(hwnd, &mut info) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // A window can still intersect a display even though its title bar is gone.
+    let caption = ScreenPoint {
+        x: info.client.left + info.client.width() / 2,
+        y: info.client.top + (title_bar_height * dpi as f32 / DEFAULT_DPI / 2.) as i32,
+    };
+    if unsafe { MonitorFromPoint(caption, MONITOR_DEFAULTTONULL) } != 0 {
+        return Ok(());
+    }
+
+    let primary = unsafe { MonitorFromPoint(ScreenPoint { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    let Some(display) = monitor_info(primary) else {
+        return Ok(());
+    };
+    let target = if info.style & WS_THICKFRAME == 0 {
+        // GPUI removes the resize frame in fullscreen.
+        display.monitor
+    } else if info.style & WS_MAXIMIZE != 0 {
+        display.work
+    } else {
+        display
+            .work
+            .fit_centered(info.window.width(), info.window.height())
+    };
+    position_window(hwnd, target)
 }
 
 #[cfg(windows)]
-pub(crate) fn window_is_offscreen(hwnd: isize) -> bool {
-    const MONITOR_DEFAULTTONULL: u32 = 0;
-    // SAFETY: hwnd is the live hub window; only queries current display bounds.
-    (unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }) == 0
+fn position_window(hwnd: isize, target: ScreenRect) -> std::io::Result<()> {
+    // Reapply after GPUI handles a possible DPI change with a suggested rectangle.
+    for _ in 0..2 {
+        // SAFETY: the caller is outside GPUI updates, so the move and resize
+        // notifications can synchronously call the window procedure.
+        if unsafe {
+            SetWindowPos(
+                hwnd,
+                0,
+                target.left,
+                target.top,
+                target.width(),
+                target.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        } == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(windows)]
 pub(crate) fn constrain_to_monitor_work_area(rect: &mut ScreenRect) {
     // SAFETY: rect is a valid screen RECT, including on secondary monitors.
     let monitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
-    let Some(work) = monitor_work_area(monitor) else {
+    let Some(MonitorInfo { work, .. }) = monitor_info(monitor) else {
         return;
     };
     let clipped = ScreenRect {
@@ -265,54 +393,22 @@ pub fn center_on_monitor_of(
     anchor: NativeWindow,
     size: gpui::Size<gpui::Pixels>,
 ) {
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn GetDpiForWindow(hwnd: isize) -> u32;
-        fn SetWindowPos(
-            hwnd: isize,
-            after: isize,
-            x: i32,
-            y: i32,
-            width: i32,
-            height: i32,
-            flags: u32,
-        ) -> i32;
+    // SAFETY: these calls only query the hub's monitor and DPI.
+    let monitor = unsafe { MonitorFromWindow(anchor.0, MONITOR_DEFAULTTONEAREST) };
+    let Some(MonitorInfo { work, .. }) = monitor_info(monitor) else {
+        return;
+    };
+    let dpi = unsafe { GetDpiForWindow(anchor.0) };
+    if dpi == 0 {
+        return;
     }
-    const SWP_NOZORDER: u32 = 0x0004;
-    const SWP_NOACTIVATE: u32 = 0x0010;
-    const DEFAULT_DPI: f32 = 96.;
-
-    // SAFETY: both handles are gpui's live windows; the calls only read
-    // monitor data and move `window`.
-    unsafe {
-        let monitor = MonitorFromWindow(anchor.0, MONITOR_DEFAULTTONEAREST);
-        let Some(work) = monitor_work_area(monitor) else {
-            return;
-        };
-        // 0 when the hub window is already gone.
-        let dpi = GetDpiForWindow(anchor.0);
-        if dpi == 0 {
-            return;
-        }
-        let scale = dpi as f32 / DEFAULT_DPI;
-        let width = ((f32::from(size.width) * scale) as i32).min(work.right - work.left);
-        let height = ((f32::from(size.height) * scale) as i32).min(work.bottom - work.top);
-        let x = work.left + (work.right - work.left - width) / 2;
-        let y = work.top + (work.bottom - work.top - height) / 2;
-        // Crossing to a monitor with another DPI makes gpui apply the size
-        // Windows suggests for it; the second call restores the exact
-        // rectangle once the window is on the target monitor.
-        for _ in 0..2 {
-            SetWindowPos(
-                window.0,
-                0,
-                x,
-                y,
-                width,
-                height,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+    let scale = dpi as f32 / DEFAULT_DPI;
+    let target = work.fit_centered(
+        (f32::from(size.width) * scale) as i32,
+        (f32::from(size.height) * scale) as i32,
+    );
+    if let Err(error) = position_window(window.0, target) {
+        eprintln!("pi-gpui: could not center the file viewer: {error}");
     }
 }
 
