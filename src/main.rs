@@ -130,9 +130,9 @@ fn main() {
         });
         #[cfg(windows)]
         cx.on_app_quit(|_| {
-            single_instance::release();
             tray::shutdown();
-            async {}
+            // GPUI releases the hub and saves its session snapshot before polling this.
+            async { single_instance::release() }
         })
         .detach();
         updater::AutoUpdater::init(cx);

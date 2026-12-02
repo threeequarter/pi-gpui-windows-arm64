@@ -34,6 +34,10 @@ use crate::ui::AnimationTicker;
 use crate::ui::prelude::*;
 use crate::updater::{AutoUpdater, UpdateStatus};
 
+mod session_restore;
+
+use session_restore::SavedSession;
+
 actions!(
     hub,
     [
@@ -305,6 +309,7 @@ pub struct HubView {
     /// Workspace from the command line or an open link, and the session to
     /// open in it (a new one when absent), started once pi is verified.
     pending_open: Option<(PathBuf, Option<PathBuf>)>,
+    restore_pending: bool,
     focus_active_chat: bool,
     /// Mouse went down in the title bar; the next move starts a window drag.
     title_bar_drag_pending: bool,
@@ -447,6 +452,8 @@ impl HubView {
             }
         })
         .detach();
+        cx.on_release(|this: &mut Self, cx| this.save_open_sessions(cx))
+            .detach();
         let mut this = Self {
             workspaces: Vec::new(),
             active_chat: None,
@@ -456,6 +463,7 @@ impl HubView {
             opening_session: None,
             state_path,
             pending_open: None,
+            restore_pending: Settings::get(cx).reopen_sessions_on_startup,
             focus_active_chat: false,
             title_bar_drag_pending: false,
             hidden_sessions: HashSet::new(),
@@ -582,6 +590,12 @@ impl HubView {
             .collect()
     }
 
+    #[cfg(windows)]
+    fn sync_tray_session_count(&self) {
+        let count = self.workspaces.iter().map(|entry| entry.chats.len()).sum();
+        crate::tray::set_open_session_count(count);
+    }
+
     /// ⌘⇧R: every open session gets a fresh pi, so updated pi, extensions,
     /// skills and settings take effect without reopening each one.
     fn reload_sessions(&mut self, _: &ReloadSessions, window: &mut Window, cx: &mut Context<Self>) {
@@ -683,12 +697,18 @@ impl HubView {
 
     fn check_installation(&mut self, cx: &mut Context<Self>) {
         self.installation = InstallationState::Checking;
-        let check = cx.background_spawn(async { pi::check_installation() });
+        let restore = self.restore_pending && Settings::get(cx).reopen_sessions_on_startup;
+        let check = cx.background_spawn(async move {
+            pi::check_installation().map(|installation| {
+                let saved = restore.then(session_restore::load_available);
+                (installation, saved)
+            })
+        });
         self._check_task = cx.spawn(async move |this, cx| {
             let result = check.await;
             this.update(cx, |this, cx| {
                 match result {
-                    Ok(installation) => {
+                    Ok((installation, saved)) => {
                         eprintln!(
                             "pi-gpui: using pi {} from {}",
                             installation.version,
@@ -701,6 +721,12 @@ impl HubView {
                         this.sync_diff_installation(cx);
                         this.check_pi_updates(cx);
                         this.check_mcp(cx);
+                        this.restore_pending = false;
+                        if Settings::get(cx).reopen_sessions_on_startup
+                            && let Some(saved) = saved
+                        {
+                            this.reopen_sessions(saved, cx);
+                        }
                         match this.pending_open.take() {
                             Some((path, Some(session))) => this.open_session(&path, session, cx),
                             Some((path, None)) => this.start_chat(&path, None, cx),
@@ -718,6 +744,33 @@ impl HubView {
             .ok();
         });
         cx.notify();
+    }
+
+    fn reopen_sessions(&mut self, saved: Vec<SavedSession>, cx: &mut Context<Self>) {
+        let mut first = None;
+        let mut preferred = None;
+        for session in saved {
+            if !self.workspaces.iter().any(|entry| entry.path == session.workspace) {
+                continue;
+            }
+            if let Some(view) =
+                self.start_chat_with(&session.workspace, Some(session.file), false, cx)
+            {
+                self.tab_order.push(view.entity_id());
+                if first.is_none() {
+                    first = Some(view.clone());
+                }
+                if session.active {
+                    preferred = Some(view);
+                }
+            }
+        }
+        if self.active_chat.is_none()
+            && self.settings_page.is_none()
+            && let Some(view) = preferred.or(first)
+        {
+            self.activate(view, cx);
+        }
     }
 
     fn entry_mut(&mut self, workspace: &Path) -> Option<&mut WorkspaceEntry> {
@@ -836,6 +889,8 @@ impl HubView {
         }
         // Dropping the chats closes their pi processes. Session files stay untouched.
         let removed = self.workspaces.remove(index);
+        #[cfg(windows)]
+        self.sync_tray_session_count();
         if let Some(active) = &self.active_chat
             && removed.chats.iter().any(|chat| chat.view == *active)
         {
@@ -1040,6 +1095,8 @@ impl HubView {
             view: view.clone(),
             _subscription: subscription,
         });
+        #[cfg(windows)]
+        self.sync_tray_session_count();
         if activate {
             self.activate(view.clone(), cx);
         } else {
@@ -1082,6 +1139,29 @@ impl HubView {
                     self.refresh_files(cx);
                 }
             }
+        }
+    }
+
+    fn save_open_sessions(&self, cx: &App) {
+        let enabled = Settings::get(cx).reopen_sessions_on_startup;
+        if enabled && self.restore_pending {
+            return;
+        }
+        let mut saved = Vec::new();
+        if enabled {
+            for (_, view) in self.tab_chats() {
+                let chat = view.read(cx);
+                if let Some(file) = chat.session_file() {
+                    saved.push(SavedSession {
+                        workspace: chat.workspace().to_path_buf(),
+                        file: file.to_path_buf(),
+                        active: self.active_chat.as_ref() == Some(&view),
+                    });
+                }
+            }
+        }
+        if let Err(error) = session_restore::save(&saved) {
+            eprintln!("pi-gpui: could not save open sessions: {error}");
         }
     }
 
@@ -2469,6 +2549,8 @@ impl HubView {
         let position = entry.chats.iter().position(|chat| &chat.view == view);
         entry.chats.retain(|chat| &chat.view != view);
         let workspace = entry.path.clone();
+        #[cfg(windows)]
+        self.sync_tray_session_count();
         if self.active_chat.as_ref() == Some(view) {
             // The neighbour in the same project takes its place, if any.
             let next = position.and_then(|position| {
@@ -2538,6 +2620,8 @@ impl HubView {
             if let Some(entry) = self.entry_mut(&row.workspace) {
                 entry.chats.retain(|chat| &chat.view != view);
             }
+            #[cfg(windows)]
+            self.sync_tray_session_count();
         }
         match platform::move_to_trash(&file) {
             Ok(()) => {
@@ -3062,6 +3146,16 @@ impl HubView {
                         .into_any_element(),
                     ))
                     .child(group("Window".into()))
+                    .child(row(
+                        "Reopen sessions on startup".into(),
+                        "Reopen saved sessions that were open when you quit Pi GPUI.".into(),
+                        toggle(
+                            "reopen_sessions_on_startup",
+                            current.reopen_sessions_on_startup,
+                            |settings| settings.reopen_sessions_on_startup,
+                            cx,
+                        ),
+                    ))
                     .child(row(
                         "Start minimized".into(),
                         "Start with the window minimized instead of showing it on screen.".into(),

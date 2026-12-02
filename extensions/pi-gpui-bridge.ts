@@ -15,7 +15,16 @@
  * 3. Component widgets: RPC forwards `setWidget` only for string arrays and
  *    drops component factories. The bridge hosts those components itself,
  *    renders them to ANSI-styled lines and forwards the lines.
+ * 4. Persistent todos: rpiv-todo's overlay hides completed rows at every
+ *    agent_start. The bridge mirrors the extension's persisted snapshots and
+ *    renders the `rpiv-todos` widget itself, keeping completed rows visible
+ *    until they are deleted or cleared. Only pi-gpui's own pi processes load
+ *    this file, so the TUI overlay keeps its upstream behavior.
  */
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
+
 const STATUS_KEY = "pi-gpui:usage";
 const WIDGET_COLUMNS = 160;
 const WIDGET_ROWS = 50;
@@ -80,8 +89,33 @@ export default function (pi: any) {
 	};
 
 	pi.on("session_start", (_event: unknown, ctx: any) => {
-		if (ctx.hasUI) hostComponentWidgets(ctx.ui);
+		if (ctx.hasUI) {
+			hostComponentWidgets(ctx.ui);
+			todoInterceptOff = todoOverlayOff();
+			if (todoForegroundSid === undefined) todoForegroundSid = todoSid(ctx);
+			refreshTodos(ctx);
+		}
 		publish(ctx);
+	});
+	const refreshTodos = (ctx: any) => {
+		if (!ctx?.hasUI || todoSid(ctx) !== todoForegroundSid) return;
+		replayTodos(ctx);
+		publishTodos(ctx.ui);
+	};
+	pi.on("session_compact", (_event: unknown, ctx: any) => refreshTodos(ctx));
+	pi.on("session_tree", (_event: unknown, ctx: any) => refreshTodos(ctx));
+	pi.on("message_end", (_event: unknown, ctx: any) => refreshTodos(ctx));
+	pi.on("tool_execution_end", (event: any, ctx: any) => {
+		if (event.toolName !== "todo" || event.isError) return;
+		if (!ctx?.hasUI || todoSid(ctx) !== todoForegroundSid) return;
+		if (!isTodoState(event.result?.details)) return;
+		todoState = copyTodoState(event.result.details);
+		publishTodos(ctx.ui);
+	});
+	pi.on("session_shutdown", (_event: unknown, ctx: any) => {
+		if (todoSid(ctx) !== todoForegroundSid) return;
+		todoForegroundSid = undefined;
+		todoState = undefined;
 	});
 	pi.on("model_select", (_event: unknown, ctx: any) => publish(ctx));
 	pi.on("agent_settled", (_event: unknown, ctx: any) => publish(ctx));
@@ -108,7 +142,28 @@ function hostComponentWidgets(ui: any) {
 	const theme = styledTheme(ui.theme);
 	ui.theme = theme;
 	const hosts = new Map<string, { dispose: () => void }>();
+	todoHosts.set(ui, {
+		theme,
+		published: "",
+		publish: (lines) => forward(TODO_WIDGET_KEY, lines, { placement: "aboveEditor" }),
+	});
 	ui.setWidget = (key: string, content: unknown, options?: { placement?: string }) => {
+		if (key === TODO_WIDGET_KEY && !todoInterceptOff) {
+			if (typeof content === "function") {
+				// The extension factory would hide completed rows; render snapshots instead.
+				publishTodos(ui);
+				return;
+			}
+			if (content === undefined) {
+				// The extension auto-hides once it hid every row; keep ours while tasks remain.
+				if (renderTodos(theme).length === 0) {
+					const host = todoHosts.get(ui);
+					if (host) host.published = "";
+					forward(key, undefined, options);
+				}
+				return;
+			}
+		}
 		hosts.get(key)?.dispose();
 		hosts.delete(key);
 		if (typeof content !== "function") {
@@ -166,6 +221,151 @@ function styledTheme(theme: any) {
 			return typeof value === "function" ? value.bind(target) : value;
 		},
 	});
+}
+
+// ---------------------------------------------------------------------------
+// Persistent todos: state mirrors rpiv-todo's persisted snapshots.
+// ---------------------------------------------------------------------------
+const TODO_WIDGET_KEY = "rpiv-todos";
+const TODO_STATE_ENTRY = "rpiv-todo-state";
+const TODO_STATUSES = new Set(["pending", "in_progress", "completed", "deleted"]);
+
+type TodoTask = {
+	id: number;
+	subject: string;
+	status: string;
+	activeForm?: string;
+	blockedBy?: number[];
+};
+type TodoState = { tasks: TodoTask[]; nextId: number };
+
+let todoState: TodoState | undefined;
+let todoForegroundSid: string | undefined;
+let todoInterceptOff = false;
+const todoHosts = new WeakMap<
+	object,
+	{ theme: any; published: string; publish: (lines: string[] | undefined) => void }
+>();
+
+const todoSid = (ctx: any): string => ctx?.sessionManager?.getSessionId?.() ?? "";
+
+function isTodoTask(value: unknown): boolean {
+	if (!value || typeof value !== "object") return false;
+	const t = value as Record<string, unknown>;
+	if (!Number.isSafeInteger(t.id) || typeof t.subject !== "string" || !TODO_STATUSES.has(t.status as string)) {
+		return false;
+	}
+	if (t.activeForm !== undefined && typeof t.activeForm !== "string") return false;
+	if (t.blockedBy !== undefined && !Array.isArray(t.blockedBy)) return false;
+	return !t.blockedBy || t.blockedBy.every(Number.isSafeInteger);
+}
+
+/** Shape guard for the `TaskDetails` snapshot (tasks + nextId), as replay.ts validates it. */
+function isTodoState(value: unknown): value is TodoState {
+	if (!value || typeof value !== "object") return false;
+	const v = value as Record<string, unknown>;
+	return Number.isSafeInteger(v.nextId) && Array.isArray(v.tasks) && v.tasks.every(isTodoTask);
+}
+
+function copyTodoState(state: TodoState): TodoState {
+	return {
+		tasks: state.tasks.map((t) => ({ ...t, blockedBy: t.blockedBy ? [...t.blockedBy] : undefined })),
+		nextId: state.nextId,
+	};
+}
+
+/** Last-write-wins branch replay, mirroring rpiv-todo state/replay.ts: state entries win over toolResult snapshots. */
+function replayTodos(ctx: any): void {
+	let fromEntries: TodoState | undefined;
+	let fromResults: TodoState | undefined;
+	for (const entry of ctx.sessionManager.getBranch()) {
+		if (entry?.type === "custom") {
+			if (entry.customType === TODO_STATE_ENTRY && isTodoState(entry.data)) fromEntries = entry.data;
+			continue;
+		}
+		const msg = entry?.type === "message" ? entry.message : undefined;
+		if (msg?.role === "toolResult" && msg.toolName === "todo" && isTodoState(msg.details)) fromResults = msg.details;
+	}
+	const found = fromEntries ?? fromResults;
+	todoState = found ? copyTodoState(found) : { tasks: [], nextId: 1 };
+}
+
+/** rpiv-todo's `maxWidgetLines: 0` turns the overlay off; honor it in the GUI too. */
+function todoOverlayOff(): boolean {
+	const home = homedir();
+	const raw = (process.env.XDG_CONFIG_HOME ?? "").trim();
+	const expanded = raw === "~" ? home : raw.startsWith("~/") ? join(home, raw.slice(2)) : raw;
+	const xdgDir = raw && isAbsolute(expanded) ? expanded : join(home, ".config");
+	for (const dir of [xdgDir, join(home, ".config")]) {
+		const path = join(dir, "rpiv-todo", "config.json");
+		if (!existsSync(path)) continue;
+		try {
+			return JSON.parse(readFileSync(path, "utf-8"))?.maxWidgetLines === 0;
+		} catch {
+			return false;
+		}
+	}
+	return false;
+}
+
+/** Same control-character stripping as rpiv-todo tool/sanitize.ts, so task text cannot inject SGR or break rows. */
+function sanitizeTodoText(value: string): string {
+	return value
+		.replace(/(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/g, "")
+		.replace(/(?:\u001b\]|\u009d)[^\u0007\u009c\u001b]*(?:\u0007|\u009c|\u001b\\)?/g, "")
+		.replace(/\u001b./g, "")
+		.replace(/[\u2028\u2029]/g, " ")
+		.replace(/[\u0000-\u001f\u007f-\u009f]/g, (character) =>
+			character === "\n" || character === "\r" || character === "\t" ? " " : "",
+		)
+		.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+}
+
+/** Overlay row grammar (view/format.ts), without the hide filter, line budget or width truncation: the GUI card wraps and expands. */
+function renderTodos(theme: any): string[] {
+	const tasks = (todoState?.tasks ?? []).filter((t) => t.status !== "deleted");
+	if (tasks.length === 0) return [];
+	const completed = tasks.filter((t) => t.status === "completed").length;
+	const active = tasks.some((t) => t.status === "in_progress");
+	const headingColor = active ? "accent" : "dim";
+	const showIds = tasks.some((t) => t.blockedBy && t.blockedBy.length > 0);
+	const lines = [
+		theme.fg(headingColor, `${active ? "●" : "○"} Todos (${completed}/${tasks.length})`),
+	];
+	tasks.forEach((task, index) => {
+		const glyph =
+			task.status === "completed"
+				? theme.fg("success", "✓")
+				: task.status === "in_progress"
+					? theme.fg("warning", "◐")
+					: theme.fg("dim", "○");
+		let subject = theme.fg(
+			task.status === "in_progress" ? "accent" : task.status === "completed" ? "muted" : "text",
+			sanitizeTodoText(task.subject),
+		);
+		if (task.status === "completed") subject = theme.strikethrough(subject);
+		let row = glyph;
+		if (showIds) row += ` ${theme.fg("dim", `#${task.id}`)}`;
+		row += ` ${subject}`;
+		if (task.status === "in_progress" && task.activeForm) {
+			row += ` ${theme.fg("muted", `(${sanitizeTodoText(task.activeForm)})`)}`;
+		}
+		if (task.blockedBy && task.blockedBy.length > 0) {
+			row += ` ${theme.fg("muted", `⛓ ${task.blockedBy.map((id) => `#${id}`).join(",")}`)}`;
+		}
+		lines.push(`${theme.fg("dim", index === tasks.length - 1 ? "└─" : "├─")} ${row}`);
+	});
+	return lines;
+}
+
+function publishTodos(ui: any): void {
+	const host = todoHosts.get(ui);
+	if (!host || todoInterceptOff) return;
+	const lines = renderTodos(host.theme);
+	const serialized = JSON.stringify(lines);
+	if (serialized === host.published) return;
+	host.published = serialized;
+	host.publish(lines.length > 0 ? lines : undefined);
 }
 
 function latestAssistantUsage(branch: any[]) {

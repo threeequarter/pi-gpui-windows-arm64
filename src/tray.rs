@@ -7,13 +7,16 @@
 use gpui::{AnyWindowHandle, App, Window};
 
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicUsize, Ordering};
 
 #[cfg(windows)]
 use futures::StreamExt as _;
 
 #[cfg(windows)]
 use crate::{platform, settings::Settings, window_state};
+
+#[cfg(windows)]
+mod badge;
 
 /// The hub window's handle, for the tray thread and the window subclass.
 #[cfg(windows)]
@@ -34,6 +37,8 @@ static MINIMIZE_TO_TRAY: AtomicBool = AtomicBool::new(false);
 static CLOSE_TO_TRAY: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static ICON_WANTED: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static OPEN_SESSION_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// Set once the icon is really there; hiding without it would leave the
 /// window unreachable. Explorer restarts clear it (TaskbarCreated).
 #[cfg(windows)]
@@ -123,6 +128,8 @@ const SM_CYSMICON: i32 = 50;
 const IDI_APPLICATION: usize = 32512;
 #[cfg(windows)]
 const NIM_ADD: u32 = 0x0;
+#[cfg(windows)]
+const NIM_MODIFY: u32 = 0x1;
 #[cfg(windows)]
 const NIM_DELETE: u32 = 0x2;
 #[cfg(windows)]
@@ -487,6 +494,13 @@ pub fn apply(cx: &mut App) {
 
 #[cfg(not(windows))]
 pub fn apply(_cx: &mut App) {}
+
+#[cfg(windows)]
+pub fn set_open_session_count(count: usize) {
+    if OPEN_SESSION_COUNT.swap(count, Ordering::SeqCst) != count {
+        post(TRAY_WINDOW.load(Ordering::SeqCst), WM_TRAY_RECONCILE);
+    }
+}
 
 /// Minimizes the hub window to the tray while a tray option is on; other
 /// windows (file viewers) and other platforms minimize as usual.
@@ -892,7 +906,8 @@ fn tray_thread(events: TraySender) {
         }
         return;
     }
-    TRAY_WINDOW.store(tray_hwnd, Ordering::Relaxed);
+    // Either the publisher sees this handle and posts, or startup reads its count.
+    TRAY_WINDOW.store(tray_hwnd, Ordering::SeqCst);
     let taskbar_created = wide("TaskbarCreated");
     // SAFETY: the message name is null-terminated and lives for the call.
     TASKBAR_CREATED.store(
@@ -935,38 +950,54 @@ fn tray_thread(events: TraySender) {
     }
 }
 
-/// Adds or removes the icon to match the settings.
+/// Keeps the icon in sync with tray settings and the number of open sessions.
 #[cfg(windows)]
 fn reconcile(tray_hwnd: isize, icon: isize, events: &TraySender) {
     if STOPPING.load(Ordering::Relaxed) {
         return;
     }
-    let wanted = ICON_WANTED.load(Ordering::Relaxed);
-    if wanted == ICON_PRESENT.load(Ordering::Relaxed) {
-        return;
-    }
-    if !wanted {
+    if !ICON_WANTED.load(Ordering::Relaxed) {
         delete_icon(tray_hwnd);
         return;
     }
+    let present = ICON_PRESENT.load(Ordering::Relaxed);
+    let count = OPEN_SESSION_COUNT.load(Ordering::SeqCst);
+    // SAFETY: reads two small-icon metrics; no pointers or window handles.
+    let (width, height) = unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+    let badge = badge::render(count, width, height);
+    if count != 0 && badge.is_none() {
+        eprintln!("pi-gpui: could not render the tray session badge");
+    }
+    let label = if count == 1 { "session" } else { "sessions" };
+    let tip = wide(&format!("Pi GPUI — {count} open {label}"));
+    let command = if present { NIM_MODIFY } else { NIM_ADD };
     // SAFETY: an all-zero NOTIFYICONDATAW is valid once its size is set; the
-    // tip is copied within its bounds and the struct lives for the call.
-    unsafe {
+    // tooltip fits in the buffer and the icon handle lives through the call.
+    let updated = unsafe {
         let mut data: NotifyIconData = std::mem::zeroed();
         data.size = std::mem::size_of::<NotifyIconData>() as u32;
         data.window = tray_hwnd;
         data.id = 1;
-        data.flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
-        data.callback_message = WM_TRAY_CALLBACK;
-        data.icon = icon;
-        let tip: Vec<u16> = "Pi GPUI".encode_utf16().collect();
-        data.tip[..tip.len()].copy_from_slice(&tip);
-        if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
-            eprintln!("pi-gpui: could not add the tray icon");
-            // The app thread decides: a window hidden meanwhile must come back.
-            events.unbounded_send(TrayEvent::Recover).ok();
-            return;
+        data.flags = NIF_ICON | NIF_TIP;
+        if !present {
+            data.flags |= NIF_MESSAGE;
+            data.callback_message = WM_TRAY_CALLBACK;
         }
+        data.icon = badge.as_ref().map_or(icon, badge::BadgeIcon::handle);
+        data.tip[..tip.len()].copy_from_slice(&tip);
+        Shell_NotifyIconW(command, &data) != 0
+    };
+    if present {
+        if !updated {
+            eprintln!("pi-gpui: could not update the tray icon");
+        }
+        return;
+    }
+    if !updated {
+        eprintln!("pi-gpui: could not add the tray icon");
+        // The app thread decides: a window hidden meanwhile must come back.
+        events.unbounded_send(TrayEvent::Recover).ok();
+        return;
     }
     ICON_PRESENT.store(true, Ordering::Relaxed);
     if STOPPING.load(Ordering::Relaxed) {

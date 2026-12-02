@@ -71,6 +71,9 @@ const DEFAULT_FILE: &str = r#"// Pi GPUI settings.
   // a tray option is on, otherwise minimized to the taskbar.
   "start_minimized": false,
 
+  // Reopen previously open sessions when Pi GPUI starts.
+  "reopen_sessions_on_startup": true,
+
   // Windows: start Pi GPUI when you sign in.
   "start_on_login": false,
 
@@ -99,6 +102,7 @@ pub struct Settings {
     pub pin_panel_sizes: bool,
     /// Start with the window minimized, hidden to the tray when it is on.
     pub start_minimized: bool,
+    pub reopen_sessions_on_startup: bool,
     /// Windows: launch when the user signs in.
     pub start_on_login: bool,
     /// Windows: minimizing hides the window to the notification area.
@@ -120,6 +124,7 @@ impl Default for Settings {
             commit_message_model: Some(DEFAULT_COMMIT_MESSAGE_MODEL.into()),
             pin_panel_sizes: false,
             start_minimized: false,
+            reopen_sessions_on_startup: true,
             start_on_login: false,
             minimize_to_tray: false,
             close_to_tray: false,
@@ -181,6 +186,9 @@ impl Settings {
             },
             pin_panel_sizes: value["pin_panel_sizes"].as_bool().unwrap_or(false),
             start_minimized: value["start_minimized"].as_bool().unwrap_or(false),
+            reopen_sessions_on_startup: value["reopen_sessions_on_startup"]
+                .as_bool()
+                .unwrap_or(defaults.reopen_sessions_on_startup),
             start_on_login: value["start_on_login"].as_bool().unwrap_or(false),
             minimize_to_tray: value["minimize_to_tray"].as_bool().unwrap_or(false),
             close_to_tray: value["close_to_tray"].as_bool().unwrap_or(false),
