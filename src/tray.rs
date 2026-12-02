@@ -60,6 +60,8 @@ const WM_TRAY_RECONCILE: u32 = WM_APP + 2;
 const WM_TRAY_EXIT: u32 = WM_APP + 3;
 #[cfg(windows)]
 const WM_TRAY_TASKBAR: u32 = WM_APP + 4;
+#[cfg(windows)]
+const WM_TRAY_CHECK_PLACEMENT: u32 = WM_APP + 5;
 
 #[cfg(windows)]
 const SW_HIDE: i32 = 0;
@@ -93,6 +95,8 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const SWP_FRAMECHANGED: u32 = 0x0020;
 #[cfg(windows)]
 const WM_NULL: u32 = 0x0000;
+#[cfg(windows)]
+const WM_DISPLAYCHANGE: u32 = 0x007E;
 #[cfg(windows)]
 const WM_NCCALCSIZE: u32 = 0x0083;
 #[cfg(windows)]
@@ -160,6 +164,8 @@ unsafe extern "system" {
     fn IsIconic(hwnd: isize) -> i32;
     fn IsWindowVisible(hwnd: isize) -> i32;
     fn GetForegroundWindow() -> isize;
+    fn GetWindowPlacement(hwnd: isize, placement: *mut WindowPlacement) -> i32;
+    fn SetWindowPlacement(hwnd: isize, placement: *const WindowPlacement) -> i32;
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
     fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
     fn SetWindowPos(
@@ -287,6 +293,18 @@ struct WndClass {
 struct CursorPoint {
     x: i32,
     y: i32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default)]
+struct WindowPlacement {
+    length: u32,
+    flags: u32,
+    show_cmd: u32,
+    min_position: CursorPoint,
+    max_position: CursorPoint,
+    normal_position: platform::ScreenRect,
 }
 
 #[cfg(windows)]
@@ -543,6 +561,7 @@ pub fn restore(window: &Window) {
         window.activate_window();
         // SAFETY: gpui's live window handle; a posted show command.
         unsafe { ShowWindowAsync(hwnd, SW_SHOW) };
+        post(hwnd, WM_TRAY_CHECK_PLACEMENT);
         return;
     }
     let command = if unsafe { IsIconic(hwnd) } != 0 {
@@ -556,6 +575,7 @@ pub fn restore(window: &Window) {
         HIDDEN.store(false, Ordering::Relaxed);
     }
     window.activate_window();
+    post(hwnd, WM_TRAY_CHECK_PLACEMENT);
 }
 
 #[cfg(not(windows))]
@@ -636,6 +656,20 @@ unsafe extern "system" fn subclass_proc(
         sync_taskbar_style(hwnd);
         return 0;
     }
+    if msg == WM_TRAY_CHECK_PLACEMENT {
+        recover_offscreen_window(hwnd);
+        return 0;
+    }
+    if msg == WM_DISPLAYCHANGE {
+        if HIDDEN.load(Ordering::Relaxed) {
+            // GPUI's disconnect handler shows the window. Leave it in the
+            // tray and check the placement when the user restores it.
+            return 0;
+        }
+        if ICON_WANTED.load(Ordering::Relaxed) {
+            post(hwnd, WM_TRAY_CHECK_PLACEMENT);
+        }
+    }
     if msg == WM_SYSCOMMAND
         && wparam & 0xFFF0 == SC_MINIMIZE
         && (MINIMIZE_TO_TRAY.load(Ordering::Relaxed) || CLOSE_TO_TRAY.load(Ordering::Relaxed))
@@ -672,6 +706,36 @@ unsafe extern "system" fn subclass_proc(
         }
     }
     result
+}
+
+#[cfg(windows)]
+fn recover_offscreen_window(hwnd: isize) {
+    // The check runs in a posted window message, after showing the hub and
+    // outside GPUI updates. Do not show a window that is hidden or minimized.
+    // SAFETY: hwnd is the live hub window and placement has the Win32 layout.
+    unsafe {
+        if HIDDEN.load(Ordering::Relaxed)
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || !platform::window_is_offscreen(hwnd)
+        {
+            return;
+        }
+        let mut placement = WindowPlacement {
+            length: std::mem::size_of::<WindowPlacement>() as u32,
+            ..WindowPlacement::default()
+        };
+        // Windows adjusts a completely off-screen WINDOWPLACEMENT to fit the
+        // current monitors without mixing workspace and screen coordinates.
+        if GetWindowPlacement(hwnd, &mut placement) == 0
+            || SetWindowPlacement(hwnd, &placement) == 0
+        {
+            eprintln!(
+                "pi-gpui: could not recover the off-screen window: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
 }
 
 /// While close-to-tray is on the window lives in the notification area only:

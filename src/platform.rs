@@ -223,6 +223,13 @@ fn monitor_work_area(monitor: isize) -> Option<ScreenRect> {
 }
 
 #[cfg(windows)]
+pub(crate) fn window_is_offscreen(hwnd: isize) -> bool {
+    const MONITOR_DEFAULTTONULL: u32 = 0;
+    // SAFETY: hwnd is the live hub window; only queries current display bounds.
+    (unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) }) == 0
+}
+
+#[cfg(windows)]
 pub(crate) fn constrain_to_monitor_work_area(rect: &mut ScreenRect) {
     // SAFETY: rect is a valid screen RECT, including on secondary monitors.
     let monitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };

@@ -3515,13 +3515,13 @@ impl ChatView {
             .w_full()
             .flex()
             .flex_col()
-            .items_center()
             .px(px(20.))
             .pt(px(top_padding))
             .pb(px(14.))
-            .child(
-                v_flex()
-                    .w_full()
+            .child({
+                let content = v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
                     .max_w(px(CONTENT_MAX_WIDTH))
                     .gap(px(6.))
                     .children(above_composer)
@@ -3594,8 +3594,10 @@ impl ChatView {
                                     .child(actions),
                             ),
                     )
-                    .children(self.widgets.render(widgets::Placement::BelowComposer, cx)),
-            )
+                    .children(self.widgets.render(widgets::Placement::BelowComposer, cx));
+                // Cap the width on a row's main axis before measuring wrapped height.
+                div().w_full().flex().justify_center().child(content)
+            })
     }
 }
 
