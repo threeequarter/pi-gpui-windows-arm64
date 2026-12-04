@@ -698,16 +698,20 @@ impl ChatView {
                     ),
                 )
                 .child(
-                    SelectableText::new(
-                        key("dialog-answer"),
-                        SharedString::from(if answer.is_empty() {
-                            "(empty answer)".to_string()
-                        } else {
-                            answer.clone()
-                        }),
-                        &self.selection,
-                    )
-                    .size(LabelSize::Small),
+                    // flex_1 + min_w_0: measure at the post-shrink width, or a
+                    // wrap paints past the single-line measured height.
+                    div().flex_1().min_w(px(0.)).child(
+                        SelectableText::new(
+                            key("dialog-answer"),
+                            SharedString::from(if answer.is_empty() {
+                                "(empty answer)".to_string()
+                            } else {
+                                answer.clone()
+                            }),
+                            &self.selection,
+                        )
+                        .size(LabelSize::Small),
+                    ),
                 )
                 .into_any_element(),
             DialogState::Cancelled | DialogState::Closed => {

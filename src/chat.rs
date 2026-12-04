@@ -2720,8 +2720,10 @@ impl ChatView {
                                     ),
                                 )
                                 .child(
-                                    SelectableText::new(key("error"), error, &self.selection)
-                                        .size(LabelSize::Small),
+                                    div().flex_1().min_w(px(0.)).child(
+                                        SelectableText::new(key("error"), error, &self.selection)
+                                            .size(LabelSize::Small),
+                                    ),
                                 ),
                         )
                     })
@@ -2962,13 +2964,15 @@ impl ChatView {
                             .child(Icon::new(icon).size(IconSize::XSmall).color(color)),
                     )
                     .child(
-                        SelectableText::new(
-                            key("notice"),
-                            SharedString::from(text.clone()),
-                            &self.selection,
-                        )
-                        .size(LabelSize::Small)
-                        .color(color),
+                        div().flex_1().min_w(px(0.)).child(
+                            SelectableText::new(
+                                key("notice"),
+                                SharedString::from(text.clone()),
+                                &self.selection,
+                            )
+                            .size(LabelSize::Small)
+                            .color(color),
+                        ),
                     )
                     .into_any_element()
             }
