@@ -310,6 +310,7 @@ pub struct HubView {
     /// open in it (a new one when absent), started once pi is verified.
     pending_open: Option<(PathBuf, Option<PathBuf>)>,
     restore_pending: bool,
+    saved_open_sessions: Option<Vec<SavedSession>>,
     focus_active_chat: bool,
     /// Mouse went down in the title bar; the next move starts a window drag.
     title_bar_drag_pending: bool,
@@ -380,8 +381,11 @@ impl HubView {
             settings::apply_theme_for(window.appearance(), cx)
         })
         .detach();
-        // The page shows the current values.
-        cx.observe_global::<Settings>(|_, cx| cx.notify()).detach();
+        cx.observe_global::<Settings>(|this, cx| {
+            this.save_open_sessions(cx);
+            cx.notify();
+        })
+        .detach();
         // Installed or updated pi in a terminal? Coming back checks again.
         cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             if window.is_window_active()
@@ -464,6 +468,7 @@ impl HubView {
             state_path,
             pending_open: None,
             restore_pending: Settings::get(cx).reopen_sessions_on_startup,
+            saved_open_sessions: None,
             focus_active_chat: false,
             title_bar_drag_pending: false,
             hidden_sessions: HashSet::new(),
@@ -721,12 +726,13 @@ impl HubView {
                         this.sync_diff_installation(cx);
                         this.check_pi_updates(cx);
                         this.check_mcp(cx);
-                        this.restore_pending = false;
                         if Settings::get(cx).reopen_sessions_on_startup
                             && let Some(saved) = saved
                         {
                             this.reopen_sessions(saved, cx);
                         }
+                        this.restore_pending = false;
+                        this.save_open_sessions(cx);
                         match this.pending_open.take() {
                             Some((path, Some(session))) => this.open_session(&path, session, cx),
                             Some((path, None)) => this.start_chat(&path, None, cx),
@@ -903,6 +909,7 @@ impl HubView {
                 .map(|chat| chat.read(cx).workspace().to_path_buf());
             self.refresh_visible_panels(cx);
         }
+        self.save_open_sessions(cx);
         self.save(cx);
         cx.notify();
     }
@@ -924,6 +931,7 @@ impl HubView {
         }
         let entry = self.workspaces.remove(from);
         self.workspaces.insert(target, entry);
+        self.save_open_sessions(cx);
         self.save(cx);
         cx.notify();
     }
@@ -946,6 +954,7 @@ impl HubView {
             .take_while(|entry| entry.favorite)
             .count();
         self.workspaces.insert(boundary, entry);
+        self.save_open_sessions(cx);
         self.save(cx);
         cx.notify();
     }
@@ -1114,12 +1123,16 @@ impl HubView {
         // active: a project header click may have pointed them elsewhere.
         let workspace = view.read(cx).workspace().to_path_buf();
         self.select_project(&workspace, cx);
+        self.save_open_sessions(cx);
         cx.notify();
     }
 
     fn on_chat_event(&mut self, chat: Entity<ChatView>, event: &ChatEvent, cx: &mut Context<Self>) {
         match event {
-            ChatEvent::Changed => cx.notify(),
+            ChatEvent::Changed => {
+                self.save_open_sessions(cx);
+                cx.notify();
+            }
             ChatEvent::NewSession => {
                 let workspace = chat.read(cx).workspace().to_path_buf();
                 self.start_chat(&workspace, None, cx);
@@ -1142,7 +1155,7 @@ impl HubView {
         }
     }
 
-    fn save_open_sessions(&self, cx: &App) {
+    fn save_open_sessions(&mut self, cx: &App) {
         let enabled = Settings::get(cx).reopen_sessions_on_startup;
         if enabled && self.restore_pending {
             return;
@@ -1160,8 +1173,12 @@ impl HubView {
                 }
             }
         }
-        if let Err(error) = session_restore::save(&saved) {
-            eprintln!("pi-gpui: could not save open sessions: {error}");
+        if self.saved_open_sessions.as_ref() == Some(&saved) {
+            return;
+        }
+        match session_restore::save(&saved) {
+            Ok(()) => self.saved_open_sessions = Some(saved),
+            Err(error) => eprintln!("pi-gpui: could not save open sessions: {error}"),
         }
     }
 
@@ -1418,6 +1435,7 @@ impl HubView {
         let tab = order.remove(from);
         order.insert(target, tab);
         self.tab_order = order;
+        self.save_open_sessions(cx);
         cx.notify();
     }
 
@@ -2568,6 +2586,7 @@ impl HubView {
                 }
             }
         }
+        self.save_open_sessions(cx);
         // A session started here may have just been written; list it.
         self.load_sessions(&workspace, cx);
         cx.notify();
@@ -2622,6 +2641,7 @@ impl HubView {
             }
             #[cfg(windows)]
             self.sync_tray_session_count();
+            self.save_open_sessions(cx);
         }
         match platform::move_to_trash(&file) {
             Ok(()) => {

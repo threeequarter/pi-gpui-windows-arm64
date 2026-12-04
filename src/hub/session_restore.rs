@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::sessions;
 
+#[derive(PartialEq, Eq)]
 pub(super) struct SavedSession {
     pub(super) workspace: PathBuf,
     pub(super) file: PathBuf,
