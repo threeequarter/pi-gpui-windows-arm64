@@ -101,9 +101,15 @@ const SWP_FRAMECHANGED: u32 = 0x0020;
 #[cfg(windows)]
 const WM_NULL: u32 = 0x0000;
 #[cfg(windows)]
+const WM_SIZE: u32 = 0x0005;
+#[cfg(windows)]
+const SIZE_MAXIMIZED: usize = 2;
+#[cfg(windows)]
 const WM_DISPLAYCHANGE: u32 = 0x007E;
 #[cfg(windows)]
 const WM_NCCALCSIZE: u32 = 0x0083;
+#[cfg(windows)]
+const WM_DPICHANGED: u32 = 0x02E0;
 #[cfg(windows)]
 const WM_LBUTTONUP: u32 = 0x0202;
 #[cfg(windows)]
@@ -669,7 +675,18 @@ unsafe extern "system" fn subclass_proc(
 ) -> isize {
     if msg == WM_TRAY_TASKBAR {
         sync_taskbar_style(hwnd);
+        if CLOSE_TO_TRAY.load(Ordering::Relaxed)
+            && is_windowed_maximized(hwnd)
+            && let Err(error) = platform::fit_window_to_reserved_work_area(hwnd)
+        {
+            eprintln!("pi-gpui: could not fit the maximized window to the work area: {error}");
+        }
         return 0;
+    }
+    if msg == WM_SIZE && wparam == SIZE_MAXIMIZED && CLOSE_TO_TRAY.load(Ordering::Relaxed) {
+        // Maximizing a tool window can cover the taskbar. Correct the native
+        // bounds after Windows finishes, not from inside the resize handler.
+        post(hwnd, WM_TRAY_TASKBAR);
     }
     if msg == WM_TIMER && wparam == PLACEMENT_TIMER {
         // SAFETY: cancels the one-shot check on the hub's own window.
@@ -710,7 +727,29 @@ unsafe extern "system" fn subclass_proc(
         }
         return 0;
     }
-    // SAFETY: the procedure gpui installed, kept when subclassing.
+    let maximized =
+        lparam != 0 && matches!(msg, WM_NCCALCSIZE | WM_DPICHANGED) && is_windowed_maximized(hwnd);
+    if maximized && msg == WM_NCCALCSIZE && wparam != 0 {
+        // SAFETY: the first RECT of NCCALCSIZE_PARAMS holds the proposed outer bounds.
+        let outer = unsafe { &*(lparam as *const platform::ScreenRect) };
+        if platform::reserved_work_area(outer).as_ref() == Some(outer) {
+            // The window already fits the work area. Insetting the client for
+            // GPUI's usual off-screen resize border would leave visible gaps.
+            return 0;
+        }
+    }
+    let dpi_bounds = if maximized && msg == WM_DPICHANGED && CLOSE_TO_TRAY.load(Ordering::Relaxed) {
+        // GPUI uses this RECT both to move the window and to size its renderer.
+        // SAFETY: WM_DPICHANGED supplies a proposed screen RECT.
+        platform::reserved_work_area(unsafe { &*(lparam as *const platform::ScreenRect) })
+    } else {
+        None
+    };
+    let lparam = dpi_bounds
+        .as_ref()
+        .map_or(lparam, |bounds| std::ptr::from_ref(bounds) as isize);
+    // SAFETY: the procedure gpui installed, kept when subclassing. A replacement
+    // DPI rectangle, if any, lives until this synchronous call returns.
     let result = unsafe {
         CallWindowProcW(
             ORIGINAL_PROC.load(Ordering::Relaxed),
@@ -720,20 +759,18 @@ unsafe extern "system" fn subclass_proc(
             lparam,
         )
     };
-    if msg == WM_NCCALCSIZE && wparam != 0 && lparam != 0 && result == 0 {
-        // The tray style can leave the maximized outer bounds behind the
-        // taskbar. GPUI removes the thick frame in fullscreen; leave it alone.
-        let maximized_frame = platform::WS_MAXIMIZE | platform::WS_THICKFRAME;
-        // SAFETY: hwnd is the live hub window.
-        let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
-        if style & maximized_frame == maximized_frame {
-            // SAFETY: the first field of NCCALCSIZE_PARAMS starts with GPUI's
-            // new client RECT in screen pixels.
-            let client = unsafe { &mut *(lparam as *mut platform::ScreenRect) };
-            platform::constrain_to_monitor_work_area(client);
-        }
+    if maximized && msg == WM_NCCALCSIZE && wparam != 0 && result == 0 {
+        // SAFETY: GPUI populated the first RECT of NCCALCSIZE_PARAMS.
+        let client = unsafe { &mut *(lparam as *mut platform::ScreenRect) };
+        platform::constrain_to_monitor_work_area(client);
     }
     result
+}
+
+#[cfg(windows)]
+fn is_windowed_maximized(hwnd: isize) -> bool {
+    // SAFETY: hwnd is the live hub window.
+    platform::is_windowed_maximized(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32)
 }
 
 #[cfg(windows)]

@@ -756,7 +756,11 @@ impl HubView {
         let mut first = None;
         let mut preferred = None;
         for session in saved {
-            if !self.workspaces.iter().any(|entry| entry.path == session.workspace) {
+            if !self
+                .workspaces
+                .iter()
+                .any(|entry| entry.path == session.workspace)
+            {
                 continue;
             }
             if let Some(view) =
@@ -2206,21 +2210,6 @@ impl HubView {
                 this.toggle_hidden(file.clone(), cx);
             }))
         });
-        let close_button = row.open_chat.clone().map(|view| {
-            IconButton::new(
-                ElementId::Name(format!("session-close:{}", row.id).into()),
-                IconName::Close,
-            )
-            .size(ButtonSize::Compact)
-            .icon_size(IconSize::XSmall)
-            .tooltip(Tooltip::with_optional_keys(
-                "Close session",
-                is_active.then(|| "⌘W".into()),
-            ))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.confirm_close(view.clone(), window, cx);
-            }))
-        });
         // ⌘ held: one click moves the session to the Trash, no question asked.
         let quick_delete = (self.command_held && row.file.is_some() && !is_running).then(|| {
             let row = row.clone();
@@ -2241,8 +2230,7 @@ impl HubView {
             None => h_flex()
                 .gap(px(2.))
                 .children(hide_button)
-                .child(menu_button)
-                .children(close_button),
+                .child(menu_button),
         };
 
         // A fork is offset by about two characters per nesting level.

@@ -183,7 +183,7 @@ pub fn native_window(window: &Window) -> Option<NativeWindow> {
 
 #[cfg(windows)]
 #[repr(C)]
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 pub(crate) struct ScreenRect {
     left: i32,
     top: i32,
@@ -255,13 +255,17 @@ const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
 #[cfg(windows)]
 const MONITOR_DEFAULTTONEAREST: u32 = 2;
 #[cfg(windows)]
-pub(crate) const WS_MAXIMIZE: u32 = 0x0100_0000;
+const WS_MAXIMIZE: u32 = 0x0100_0000;
 #[cfg(windows)]
-pub(crate) const WS_THICKFRAME: u32 = 0x0004_0000;
+const WS_MINIMIZE: u32 = 0x2000_0000;
+#[cfg(windows)]
+const WS_THICKFRAME: u32 = 0x0004_0000;
 #[cfg(windows)]
 const SWP_NOZORDER: u32 = 0x0004;
 #[cfg(windows)]
 const SWP_NOACTIVATE: u32 = 0x0010;
+#[cfg(windows)]
+const SWP_FRAMECHANGED: u32 = 0x0020;
 #[cfg(windows)]
 const DEFAULT_DPI: f32 = 96.;
 
@@ -273,6 +277,7 @@ unsafe extern "system" {
     fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
     fn GetMonitorInfoW(monitor: isize, info: *mut MonitorInfo) -> i32;
     fn GetWindowInfo(hwnd: isize, info: *mut WindowInfo) -> i32;
+    fn GetWindowRect(hwnd: isize, rect: *mut ScreenRect) -> i32;
     fn GetDpiForWindow(hwnd: isize) -> u32;
     fn SetWindowPos(
         hwnd: isize,
@@ -330,11 +335,11 @@ pub(crate) fn recover_offscreen_window(hwnd: isize, title_bar_height: f32) -> st
             .work
             .fit_centered(info.window.width(), info.window.height())
     };
-    position_window(hwnd, target)
+    position_window(hwnd, target, 0)
 }
 
 #[cfg(windows)]
-fn position_window(hwnd: isize, target: ScreenRect) -> std::io::Result<()> {
+fn position_window(hwnd: isize, target: ScreenRect, flags: u32) -> std::io::Result<()> {
     // Reapply after GPUI handles a possible DPI change with a suggested rectangle.
     for _ in 0..2 {
         // SAFETY: the caller is outside GPUI updates, so the move and resize
@@ -347,7 +352,7 @@ fn position_window(hwnd: isize, target: ScreenRect) -> std::io::Result<()> {
                 target.top,
                 target.width(),
                 target.height(),
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                SWP_NOZORDER | SWP_NOACTIVATE | flags,
             )
         } == 0
         {
@@ -358,10 +363,44 @@ fn position_window(hwnd: isize, target: ScreenRect) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-pub(crate) fn constrain_to_monitor_work_area(rect: &mut ScreenRect) {
+pub(crate) fn is_windowed_maximized(style: u32) -> bool {
+    // GPUI removes the thick frame in fullscreen, even when entering from maximized.
+    style & (WS_MAXIMIZE | WS_MINIMIZE | WS_THICKFRAME) == (WS_MAXIMIZE | WS_THICKFRAME)
+}
+
+#[cfg(windows)]
+fn monitor_info_for_rect(rect: &ScreenRect) -> Option<MonitorInfo> {
     // SAFETY: rect is a valid screen RECT, including on secondary monitors.
-    let monitor = unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) };
-    let Some(MonitorInfo { work, .. }) = monitor_info(monitor) else {
+    monitor_info(unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) })
+}
+
+#[cfg(windows)]
+pub(crate) fn reserved_work_area(rect: &ScreenRect) -> Option<ScreenRect> {
+    let MonitorInfo { monitor, work, .. } = monitor_info_for_rect(rect)?;
+    // If Windows reserves no space, leave GPUI's auto-hide reveal edge alone.
+    (work != monitor && work.width() > 0 && work.height() > 0).then_some(work)
+}
+
+/// Fits the native frame, not just the client: the taskbar must be outside
+/// the window's hit-test bounds. Call it outside GPUI updates.
+#[cfg(windows)]
+pub(crate) fn fit_window_to_reserved_work_area(hwnd: isize) -> std::io::Result<()> {
+    let mut outer = ScreenRect::default();
+    // SAFETY: hwnd is the live hub window and outer is writable.
+    if unsafe { GetWindowRect(hwnd, &mut outer) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if let Some(work) = reserved_work_area(&outer)
+        && work != outer
+    {
+        position_window(hwnd, work, SWP_FRAMECHANGED)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) fn constrain_to_monitor_work_area(rect: &mut ScreenRect) {
+    let Some(MonitorInfo { work, .. }) = monitor_info_for_rect(rect) else {
         return;
     };
     let clipped = ScreenRect {
@@ -407,7 +446,7 @@ pub fn center_on_monitor_of(
         (f32::from(size.width) * scale) as i32,
         (f32::from(size.height) * scale) as i32,
     );
-    if let Err(error) = position_window(window.0, target) {
+    if let Err(error) = position_window(window.0, target, 0) {
         eprintln!("pi-gpui: could not center the file viewer: {error}");
     }
 }
