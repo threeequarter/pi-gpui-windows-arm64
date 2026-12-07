@@ -21,8 +21,10 @@ strip "$app/bin/pi-gpui"
 cp resources/linux/pi-gpui.desktop "$app/share/applications/pi-gpui.desktop"
 cp resources/linux/pi-gpui.png "$app/share/icons/hicolor/512x512/apps/pi-gpui.png"
 cp LICENSE "$app/share/pi-gpui/LICENSE"
-# The bundled JetBrains Mono font is distributed under this license.
+# Notices for the fonts embedded in the app.
 cp assets/fonts/OFL.txt "$app/share/pi-gpui/JetBrainsMono-OFL.txt"
+cp assets/fonts/noto-sans/OFL.txt "$app/share/pi-gpui/NotoSans-OFL.txt"
+cp assets/fonts/STIXTwoMath-OFL.txt "$app/share/pi-gpui/"
 asset="$target/pi-gpui-$version-linux-$arch.tar.gz"
 tar -czf "$asset" -C "$target" pi-gpui.app
 echo "$asset"

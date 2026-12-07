@@ -363,6 +363,50 @@ enum AfterFork {
     Send(String),
 }
 
+enum EditDestination {
+    CurrentSession,
+    NewSession,
+}
+
+enum AfterNavigation {
+    KeepComposer,
+    Compose(String),
+    Retry(String),
+}
+
+enum Navigation {
+    FindingRetry {
+        request_id: String,
+        row: usize,
+        message: String,
+    },
+    Moving {
+        request_id: String,
+        entry_id: String,
+        confirmed: bool,
+        then: AfterNavigation,
+    },
+}
+
+impl Navigation {
+    fn request_id(&self) -> &str {
+        match self {
+            Self::FindingRetry { request_id, .. } | Self::Moving { request_id, .. } => request_id,
+        }
+    }
+
+    fn unsent_edit(self) -> Option<String> {
+        match self {
+            Self::FindingRetry { message, .. }
+            | Self::Moving {
+                then: AfterNavigation::Retry(message),
+                ..
+            } => Some(message),
+            _ => None,
+        }
+    }
+}
+
 pub struct ChatView {
     workspace: PathBuf,
     session_file: Option<PathBuf>,
@@ -384,7 +428,7 @@ pub struct ChatView {
     forking: Option<Forking>,
     /// A user message being edited in place: its row and the field.
     editing: Option<(usize, Entity<TextInput>)>,
-    /// An edited message to send once the fork's transcript is loaded.
+    /// An edited message to send once the new branch's transcript is loaded.
     send_after_reload: Option<String>,
     /// The session switched to a fork; the sidebar should reload its list.
     forked: bool,
@@ -418,9 +462,8 @@ pub struct ChatView {
     log_viewer: Option<log_viewer::LogViewer>,
     /// The tool call the log viewer shows just ended: load its full log.
     log_finished: Option<usize>,
-    /// A tree navigation prompt in flight: request id and the text to put
-    /// back into the composer (when moving to a user message).
-    navigating: Option<(String, Option<String>)>,
+    navigation_available: bool,
+    navigating: Option<Navigation>,
     usage_stats: Option<usage::Stats>,
     usage_extra: Option<usage::Extra>,
     widgets: widgets::Widgets,
@@ -549,6 +592,7 @@ impl ChatView {
             tree: None,
             log_viewer: None,
             log_finished: None,
+            navigation_available: false,
             navigating: None,
             usage_stats: None,
             usage_extra: None,
@@ -654,12 +698,15 @@ impl ChatView {
         self.switching_model = false;
         self.forking = None;
         self.editing = None;
-        self.send_after_reload = None;
+        self.abandon_navigation(cx);
+        if let Some(message) = self.send_after_reload.take() {
+            self.restore_message(message, cx);
+        }
         self.forked = false;
         self.mcp_requests.clear();
         self.mcp_reconnects.clear();
         self.compacting = false;
-        self.navigating = None;
+        self.navigation_available = false;
         self.tree = None;
         self.log_viewer = None;
         self.model_picker = None;
@@ -763,7 +810,7 @@ impl ChatView {
         if message.is_empty() || !matches!(self.connection, Connection::Ready(_)) {
             return;
         }
-        if self.compacting || self.navigating.is_some() {
+        if self.compacting || self.navigating.is_some() || self.send_after_reload.is_some() {
             return;
         }
         if let Some((name, arguments)) = slash::parse(message) {
@@ -1094,17 +1141,17 @@ impl ChatView {
             return;
         }
         let command = record["command"].as_str().unwrap_or("?");
+        let is_navigation = self
+            .navigating
+            .as_ref()
+            .is_some_and(|navigation| record["id"].as_str() == Some(navigation.request_id()));
         // Only "started" leads to agent_start; anything else ends the wait here.
-        if command == "prompt" && record["data"]["disposition"] != "started" {
+        if command == "prompt" && !is_navigation && record["data"]["disposition"] != "started" {
             self.pending_prompt = false;
         }
         if command == "set_model" {
             self.switching_model = false;
         }
-        let is_navigation = self
-            .navigating
-            .as_ref()
-            .is_some_and(|(id, _)| record["id"].as_str() == Some(id.as_str()));
         if record["success"].as_bool() == Some(false) {
             if matches!(command, "get_fork_messages" | "fork" | "clone") {
                 self.abandon_fork(cx);
@@ -1112,10 +1159,11 @@ impl ChatView {
             if command == "get_messages"
                 && let Some(message) = self.send_after_reload.take()
             {
-                self.restore_edit(AfterFork::Send(message), cx);
+                self.loading_history = false;
+                self.restore_message(message, cx);
             }
             if is_navigation {
-                self.navigating = None;
+                self.abandon_navigation(cx);
             }
             if command == "compact" {
                 self.compacting = false;
@@ -1154,8 +1202,10 @@ impl ChatView {
                 self.needs_list_reset = true;
                 self.attach_bootstraps(false, cx);
                 self.request_stats();
-                if let Some(message) = self.send_after_reload.take() {
-                    self.send_prompt(&message, cx);
+                if let Some(message) = self.send_after_reload.take()
+                    && !self.send_prompt(&message, cx)
+                {
+                    self.restore_message(message, cx);
                 }
             }
             "get_available_models" => {
@@ -1193,17 +1243,13 @@ impl ChatView {
             "set_thinking_level" => self.send_all([json!({ "type": "get_state" })]),
             "get_fork_messages" => self.continue_fork(data, cx),
             "fork" | "clone" => self.finish_fork(data, cx),
-            "prompt" if is_navigation => {
-                if let Some((_, text)) = self.navigating.take() {
-                    if let Some(text) = text {
-                        self.composer
-                            .update(cx, |composer, cx| composer.set_text(text, cx));
-                    }
-                    self.fork_parent = None;
-                    self.reload_transcript(cx);
-                }
-            }
+            "prompt" if is_navigation => self.finish_navigation(data, cx),
             "get_commands" => {
+                self.navigation_available = data["commands"].as_array().is_some_and(|commands| {
+                    commands.iter().any(|command| {
+                        command["name"] == pi::NAVIGATE_COMMAND && command["source"] == "extension"
+                    })
+                });
                 self.slash_commands = slash::builtin();
                 self.slash_commands.extend(slash::from_pi(data));
             }
@@ -1214,6 +1260,9 @@ impl ChatView {
                     view.selected = current.unwrap_or(lines.len().saturating_sub(1));
                     view.lines = Some(lines);
                     view.scroll_to_selected = true;
+                }
+                if is_navigation {
+                    self.resolve_retry(data, cx);
                 }
             }
             "compact" => {
@@ -1846,26 +1895,108 @@ impl ChatView {
                 Tone::Info,
                 "Wait until pi is idle, then move in the tree.".to_string(),
             );
-        } else if pi::bridge_extension().is_none() {
-            self.push_notice(
-                Tone::Error,
-                "Moving in the tree needs the app's pi extension, which could not be written to the app data folder.".to_string(),
-            );
         } else {
-            let mut message = format!("/{} {}", pi::NAVIGATE_COMMAND, line.id);
-            if summarize {
-                message.push_str(" summarize");
-            }
-            match self.send(json!({ "type": "prompt", "message": message })) {
-                Ok(id) => {
-                    let text = (line.kind == tree::NodeKind::User).then(|| line.text.clone());
-                    self.navigating = Some((id, text));
-                }
-                Err(error) => self.push_notice(Tone::Error, error),
-            }
+            let then = if line.kind == tree::NodeKind::User {
+                AfterNavigation::Compose(line.text)
+            } else {
+                AfterNavigation::KeepComposer
+            };
+            self.start_navigation(line.id, summarize, then, cx);
         }
         self.sync_list(previous_len, Vec::new());
         self.close_tree(window, cx);
+    }
+
+    fn start_navigation(
+        &mut self,
+        entry_id: String,
+        summarize: bool,
+        then: AfterNavigation,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = if summarize { " summarize" } else { "" };
+        let response = if self.navigation_available {
+            let message = format!("/{} {entry_id}{mode}", pi::NAVIGATE_COMMAND);
+            self.send(json!({ "type": "prompt", "message": message }))
+        } else {
+            Err("Pi did not load the app's session tree command.".to_string())
+        };
+        match response {
+            Ok(request_id) => {
+                self.navigating = Some(Navigation::Moving {
+                    request_id,
+                    entry_id,
+                    confirmed: false,
+                    then,
+                });
+            }
+            Err(error) => {
+                self.push_notice(Tone::Error, error);
+                if let AfterNavigation::Retry(message) = then {
+                    self.restore_message(message, cx);
+                }
+            }
+        }
+    }
+
+    fn finish_navigation(&mut self, data: &Value, cx: &mut Context<Self>) {
+        let Some(Navigation::Moving {
+            confirmed, then, ..
+        }) = self.navigating.take()
+        else {
+            return;
+        };
+        if !confirmed || data["disposition"] != "handled" {
+            self.push_notice(
+                Tone::Warning,
+                "Pi did not confirm the tree move.".to_string(),
+            );
+            if let AfterNavigation::Retry(message) = then {
+                self.restore_message(message, cx);
+            }
+            return;
+        }
+        match then {
+            AfterNavigation::KeepComposer => {}
+            AfterNavigation::Compose(text) => {
+                self.composer
+                    .update(cx, |composer, cx| composer.set_text(text, cx));
+            }
+            AfterNavigation::Retry(message) => self.send_after_reload = Some(message),
+        }
+        self.reload_transcript(cx);
+    }
+
+    fn abandon_navigation(&mut self, cx: &mut Context<Self>) {
+        if let Some(message) = self.navigating.take().and_then(Navigation::unsent_edit) {
+            self.restore_message(message, cx);
+        }
+    }
+
+    fn resolve_retry(&mut self, data: &Value, cx: &mut Context<Self>) {
+        let Some(Navigation::FindingRetry { row, message, .. }) = self.navigating.take() else {
+            return;
+        };
+        let users = self.rows.iter().rev().filter_map(|row| match row {
+            Row::User { text, .. } => Some(text.as_ref()),
+            _ => None,
+        });
+        let rows_after_target = self.rows.iter().skip(row + 1);
+        let target_from_end = rows_after_target
+            .filter(|row| matches!(row, Row::User { .. }))
+            .count();
+        let entry_id = matches!(self.rows.get(row), Some(Row::User { .. }))
+            .then(|| tree::match_user_suffix(data, users, target_from_end))
+            .flatten();
+        let Some(entry_id) = entry_id else {
+            self.push_notice(
+                Tone::Error,
+                "Could not match this message on Pi's active branch. Try selecting it in the session tree.".to_string(),
+            );
+            self.restore_message(message, cx);
+            return;
+        };
+        self.start_navigation(entry_id, false, AfterNavigation::Retry(message), cx);
     }
 
     /// Forks a new session from the selected user message.
@@ -1965,9 +2096,12 @@ impl ChatView {
     }
 
     fn restore_edit(&mut self, then: AfterFork, cx: &mut Context<Self>) {
-        let AfterFork::Send(message) = then else {
-            return;
-        };
+        if let AfterFork::Send(message) = then {
+            self.restore_message(message, cx);
+        }
+    }
+
+    fn restore_message(&mut self, message: String, cx: &mut Context<Self>) {
         self.composer.update(cx, |composer, cx| {
             let draft = composer.text();
             let text = if draft.trim().is_empty() {
@@ -2055,7 +2189,7 @@ impl ChatView {
         self.reload_transcript(cx);
     }
 
-    /// Opens a user message for editing; sending it forks the session there.
+    /// Opens a user message for editing and sending from that point.
     fn start_edit(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(Row::User { text, .. }) = self.rows.get(row) else {
             return;
@@ -2088,8 +2222,12 @@ impl ChatView {
         }
     }
 
-    /// Forks before the edited message and sends the new text there.
-    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn commit_edit(
+        &mut self,
+        destination: EditDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some((row, input)) = &self.editing else {
             return;
         };
@@ -2107,8 +2245,28 @@ impl ChatView {
             cx.notify();
             return;
         }
-        self.cancel_edit(window, cx);
-        self.fork_from_row(row, Some(message), cx);
+        match destination {
+            EditDestination::NewSession => {
+                self.cancel_edit(window, cx);
+                self.fork_from_row(row, Some(message), cx);
+            }
+            EditDestination::CurrentSession => match self.send(json!({ "type": "get_entries" })) {
+                Ok(request_id) => {
+                    self.navigating = Some(Navigation::FindingRetry {
+                        request_id,
+                        row,
+                        message,
+                    });
+                    self.cancel_edit(window, cx);
+                }
+                Err(error) => {
+                    let previous_len = self.rows.len();
+                    self.push_notice(Tone::Error, error);
+                    self.sync_list(previous_len, Vec::new());
+                    cx.notify();
+                }
+            },
+        }
     }
 
     fn toggle_thought(&mut self, row: usize, thought: usize, cx: &mut Context<Self>) {
@@ -2354,6 +2512,17 @@ impl ChatView {
                     self.usage_extra = Some(extra);
                 }
             }
+            "setStatus" if record["statusKey"] == pi::NAVIGATION_STATUS_KEY => {
+                if let Some(Navigation::Moving {
+                    entry_id,
+                    confirmed,
+                    ..
+                }) = &mut self.navigating
+                    && record["statusText"].as_str() == Some(entry_id.as_str())
+                {
+                    *confirmed = true;
+                }
+            }
             "setStatus" if self.bootstrap_signaled(record) => {}
             "setWidget" => self.widgets.apply(record),
             // Other statuses, setTitle: no UI for them yet.
@@ -2382,6 +2551,10 @@ impl ChatView {
             text.push_str(stderr_tail);
         }
         self.connection = Connection::Exited(text.clone());
+        self.abandon_navigation(cx);
+        if let Some(message) = self.send_after_reload.take() {
+            self.restore_message(message, cx);
+        }
         self.push_notice(Tone::Error, text);
     }
 
@@ -2593,7 +2766,8 @@ impl ChatView {
                         Some((_, input)) => v_flex()
                             .key_context(EDIT_CONTEXT)
                             .on_action(cx.listener(|this, _: &Submit, window, cx| {
-                                this.commit_edit(window, cx)
+                                cx.stop_propagation();
+                                this.commit_edit(EditDestination::NewSession, window, cx);
                             }))
                             .on_action(cx.listener(|this, _: &CancelEdit, window, cx| {
                                 this.cancel_edit(window, cx)
@@ -2608,6 +2782,7 @@ impl ChatView {
                             .child(
                                 h_flex()
                                     .justify_end()
+                                    .flex_wrap()
                                     .gap(px(4.))
                                     .child(
                                         Button::new("edit-cancel", "Cancel")
@@ -2617,16 +2792,28 @@ impl ChatView {
                                                 this.cancel_edit(window, cx)
                                             })),
                                     )
+                                    .when(self.navigation_available, |this| {
+                                        this.child(
+                                            Button::new("edit-retry", "Retry here")
+                                                .size(ButtonSize::Compact)
+                                                .tooltip(Tooltip::text(
+                                                    "Send from this point on a new branch in the same session",
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.commit_edit(EditDestination::CurrentSession, window, cx);
+                                                })),
+                                        )
+                                    })
                                     .child(
-                                        Button::new("edit-send", "Send")
+                                        Button::new("edit-send", "Send in fork")
                                             .size(ButtonSize::Compact)
                                             .style(ButtonStyle::Tinted(TintColor::Accent))
                                             .tooltip(Tooltip::with_keys(
-                                                "Send in a fork of this session",
+                                                "Send in a new session",
                                                 "Enter",
                                             ))
                                             .on_click(cx.listener(|this, _, window, cx| {
-                                                this.commit_edit(window, cx)
+                                                this.commit_edit(EditDestination::NewSession, window, cx);
                                             })),
                                     ),
                             ),
@@ -2654,7 +2841,7 @@ impl ChatView {
                                             IconButton::new(("edit", index), IconName::Pencil)
                                                 .size(ButtonSize::Compact)
                                                 .icon_size(IconSize::XSmall)
-                                                .tooltip(Tooltip::text("Edit and send in a fork"))
+                                                .tooltip(Tooltip::text("Edit and resend"))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.start_edit(index, window, cx)

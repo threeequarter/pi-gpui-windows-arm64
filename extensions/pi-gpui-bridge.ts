@@ -7,7 +7,7 @@
  *
  * 1. Moving within the session tree: the app sends
  *    `/pi-gpui-navigate <entryId> [summarize]` as a prompt and reloads the
- *    transcript when pi answers "handled".
+ *    transcript after the bridge confirms the move.
  * 2. Usage details for the context popover: the last turn's tokens, the
  *    prompt cache lifetime, whether the provider bills a subscription, and
  *    plan limits from provider response headers. They are published as JSON
@@ -51,7 +51,10 @@ export default function (pi: any) {
 			const [targetId, mode] = args.trim().split(/\s+/);
 			if (!targetId) return;
 			await ctx.waitForIdle?.();
-			await ctx.navigateTree(targetId, { summarize: mode === "summarize" });
+			const result = await ctx.navigateTree(targetId, { summarize: mode === "summarize" });
+			if (!result.cancelled) {
+				ctx.ui.setStatus("pi-gpui:navigated", targetId);
+			}
 		},
 	});
 

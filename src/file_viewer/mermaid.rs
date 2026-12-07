@@ -24,6 +24,25 @@ static SVG_OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
     }
 });
 
+static PDF_SVG_OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
+    let mut fontdb = usvg::fontdb::Database::new();
+    fontdb.load_font_data(
+        include_bytes!("../../assets/fonts/noto-sans/NotoSans-Regular.ttf").to_vec(),
+    );
+    fontdb
+        .load_font_data(include_bytes!("../../assets/fonts/noto-sans/NotoSans-Bold.ttf").to_vec());
+    fontdb.set_sans_serif_family("Noto Sans");
+    usvg::Options {
+        font_family: "Noto Sans".into(),
+        fontdb: Arc::new(fontdb),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_string: Box::new(|_, _| None),
+            ..usvg::ImageHrefResolver::default()
+        },
+        ..usvg::Options::default()
+    }
+});
+
 pub(super) fn render(
     source: &str,
     colors: &ThemeColors,
@@ -31,16 +50,15 @@ pub(super) fn render(
     font_family: &str,
 ) -> Result<RasterPreview, String> {
     let svg = render_svg(source, colors, dark, font_family)?;
-    let (pixmap, natural) = rasterize(&svg)?;
+    let (pixmap, natural) = rasterize(&svg, &SVG_OPTIONS)?;
     preview(pixmap, natural)
 }
 
-pub(super) fn render_png(source: &str) -> Result<(Vec<u8>, u32), String> {
+pub(super) fn render_png(source: &str) -> Result<Vec<u8>, String> {
     let theme = crate::ui::Theme::ayu(false);
-    let svg = render_svg(source, &theme.colors, false, "Arial")?;
-    let (pixmap, natural) = rasterize(&svg)?;
-    let png = pixmap.encode_png().map_err(|error| error.to_string())?;
-    Ok((png, natural.width().ceil() as u32))
+    let svg = render_svg(source, &theme.colors, false, &PDF_SVG_OPTIONS.font_family)?;
+    let (pixmap, _) = rasterize(&svg, &PDF_SVG_OPTIONS)?;
+    pixmap.encode_png().map_err(|error| error.to_string())
 }
 
 fn render_svg(
@@ -67,9 +85,8 @@ fn render_svg(
     Ok(svg.svg().to_string())
 }
 
-fn rasterize(svg: &str) -> Result<(Pixmap, usvg::Size), String> {
-    let tree =
-        usvg::Tree::from_data(svg.as_bytes(), &SVG_OPTIONS).map_err(|error| error.to_string())?;
+fn rasterize(svg: &str, options: &usvg::Options<'_>) -> Result<(Pixmap, usvg::Size), String> {
+    let tree = usvg::Tree::from_data(svg.as_bytes(), options).map_err(|error| error.to_string())?;
     let natural = tree.size();
     let width = (natural.width() * RASTER_SCALE).ceil() as u32;
     let height = (natural.height() * RASTER_SCALE).ceil() as u32;

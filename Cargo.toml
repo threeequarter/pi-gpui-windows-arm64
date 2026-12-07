@@ -27,7 +27,9 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 dunce = "1"
 # Watches the active project so the Files and Changes panels update on their own.
 notify = "8"
-# Isolates the PDF converter and stages its output before replacing the destination.
+# Native Markdown-to-PDF renderer; no HTTP image fetching or SVG loading.
+markdown2pdf = { version = "=1.6.3", default-features = false }
+# Private PDF assets and atomic output replacement.
 tempfile = "3"
 # Zed's Mermaid backend: diagram text to raster-safe SVG, no browser. Pinned
 # and feature-selected like Zed's mermaid_render crate (cytoscape layout, no

@@ -544,6 +544,7 @@ pub async fn available_models(installation: Installation) -> Result<Vec<ModelInf
 
 /// The bridge's command; hidden from the command menu.
 pub const NAVIGATE_COMMAND: &str = "pi-gpui-navigate";
+pub const NAVIGATION_STATUS_KEY: &str = "pi-gpui:navigated";
 
 #[cfg(test)]
 mod tests {

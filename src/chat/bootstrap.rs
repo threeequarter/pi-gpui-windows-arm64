@@ -235,32 +235,9 @@ impl ChatView {
 
 /// Bootstrap runs on the current branch of a `get_entries` answer, in order.
 pub(super) fn find(data: &Value) -> Vec<Found> {
-    let entries = data["entries"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let by_id: HashMap<&str, &Value> = entries
-        .iter()
-        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
-        .collect();
-    let mut branch = Vec::new();
-    let mut next = data["leafId"].as_str();
-    while let Some(id) = next {
-        let Some(entry) = by_id.get(id) else {
-            break;
-        };
-        branch.push(*entry);
-        next = entry["parentId"].as_str();
-        // A malformed tree must not loop forever.
-        if branch.len() > entries.len() {
-            break;
-        }
-    }
-    branch.reverse();
-
     let mut found: Vec<Found> = Vec::new();
     let mut awaiting_user = Vec::new();
-    for entry in branch {
+    for entry in tree::active_branch(data) {
         match entry["type"].as_str() {
             Some("custom") => {
                 let Some(run) = entry["data"]["run"].as_str() else {

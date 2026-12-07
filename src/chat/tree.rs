@@ -60,6 +60,55 @@ struct Visible {
     children: Vec<usize>,
 }
 
+/// Entries on the active branch of a `get_entries` response, root first.
+pub(super) fn active_branch(data: &Value) -> Vec<&Value> {
+    let Some(entries) = data["entries"].as_array() else {
+        return Vec::new();
+    };
+    let by_id: HashMap<_, _> = entries
+        .iter()
+        .filter_map(|entry| Some((entry["id"].as_str()?, entry)))
+        .collect();
+    let mut branch = Vec::new();
+    let mut next = data["leafId"].as_str();
+    while let Some(id) = next {
+        let Some(entry) = by_id.get(id).copied() else {
+            return Vec::new();
+        };
+        if branch.len() == entries.len() {
+            return Vec::new();
+        }
+        branch.push(entry);
+        next = entry["parentId"].as_str();
+    }
+    branch.reverse();
+    branch
+}
+
+/// Match the visible user messages from newest to oldest. Compacted history
+/// can be absent from the transcript; inactive branches cannot supply a match.
+pub(super) fn match_user_suffix<'a>(
+    data: &Value,
+    newest_first: impl Iterator<Item = &'a str>,
+    target_from_end: usize,
+) -> Option<String> {
+    let mut users = active_branch(data)
+        .into_iter()
+        .rev()
+        .filter(|entry| entry["type"] == "message" && entry["message"]["role"] == "user");
+    let mut target = None;
+    for (index, expected) in newest_first.enumerate() {
+        let entry = users.next()?;
+        if crate::sessions::message_text(&entry["message"]).trim() != expected.trim() {
+            return None;
+        }
+        if index == target_from_end {
+            target = entry["id"].as_str().map(str::to_string);
+        }
+    }
+    target
+}
+
 /// Flattens a `get_entries` response. Returns the lines and the index of the
 /// current position.
 pub(super) fn flatten(data: &Value) -> (Vec<TreeLine>, Option<usize>) {
@@ -328,6 +377,26 @@ mod tests {
         assert_eq!(current, Some(5));
         assert!(lines[5].current && lines[4].active && !lines[2].active);
         assert_eq!(lines[2].label.as_deref(), Some("idea"));
+    }
+
+    #[test]
+    fn retry_resolves_to_active_branch_with_duplicate_prompt_text() {
+        let mut data = sample();
+        data["entries"]
+            .as_array_mut()
+            .unwrap()
+            .push(message("u4", Some("a1"), "user", "branch B"));
+
+        let entry = match_user_suffix(&data, ["branch B"].into_iter(), 0);
+
+        assert_eq!(entry.as_deref(), Some("u3"));
+    }
+
+    #[test]
+    fn retry_rejects_a_transcript_that_does_not_match_the_active_branch() {
+        let entry = match_user_suffix(&sample(), ["branch B", "unsaved prompt"].into_iter(), 0);
+
+        assert_eq!(entry, None);
     }
 
     #[test]
