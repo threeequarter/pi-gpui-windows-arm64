@@ -101,6 +101,7 @@ impl Warden {
         let mut lines = lines.into_iter();
         self.level = lines.next().as_deref().and_then(Level::parse);
         self.lines = lines.collect();
+        self.close_if_idle();
     }
 
     pub fn push_notice(&mut self, tone: Tone, text: String) {
@@ -112,6 +113,7 @@ impl Warden {
             text,
         });
         self.unread += 1;
+        self.close_if_idle();
     }
 
     pub fn push_confirm(&mut self, record: &Value) {
@@ -134,18 +136,25 @@ impl Warden {
                 .unwrap_or_default(),
         });
         self.unread += 1;
+        self.close_if_idle();
     }
 
     pub fn take_confirm(&mut self, id: &str) -> Option<Confirm> {
-        (self.confirm.as_ref()?.id == id).then(|| self.confirm.take().unwrap())
+        let confirm = (self.confirm.as_ref()?.id == id).then(|| self.confirm.take().unwrap());
+        self.close_if_idle();
+        confirm
     }
 
     /// A confirm pi resolved by timeout leaves nothing to answer once the run settles.
     pub fn clear_confirm(&mut self) {
         self.confirm = None;
+        self.close_if_idle();
     }
 
     pub fn toggle(&mut self) {
+        if !self.interactive() {
+            return;
+        }
         self.open = !self.open;
         if self.open {
             self.unread = 0;
@@ -169,8 +178,21 @@ impl Warden {
             .or((!self.notices.is_empty()).then_some(Level::Muted))
     }
 
+    /// Only an amber or red dot has something to review: idle grey and green
+    /// verdicts are display-only, with no click and no popover.
+    fn interactive(&self) -> bool {
+        matches!(self.dot_level(), Some(Level::Warning | Level::Error))
+    }
+
+    fn close_if_idle(&mut self) {
+        if !self.interactive() {
+            self.open = false;
+        }
+    }
+
     pub fn render_dot(&self, cx: &mut Context<ChatView>) -> AnyElement {
         let level = self.dot_level().unwrap_or(Level::Muted);
+        let interactive = self.interactive();
         let colors = cx.theme().colors.clone();
         let unread = self.unread;
         let open = self.open;
@@ -180,16 +202,20 @@ impl Warden {
                 div()
                     .id("warden-dot")
                     .p(px(4.))
-                    .cursor_pointer()
-                    .when(open, |this| this.bg(colors.ghost_element_selected))
-                    .hover(|style| style.bg(colors.ghost_element_hover))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.subagents.close();
-                        this.todos.close();
-                        this.warden.toggle();
-                        cx.notify();
-                    }))
+                    .when(interactive, |this| {
+                        this.cursor_pointer()
+                            .when(open, |this| this.bg(colors.ghost_element_selected))
+                            .hover(|style| style.bg(colors.ghost_element_hover))
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.subagents.close();
+                                this.todos.close();
+                                this.warden.toggle();
+                                cx.notify();
+                            }))
+                    })
                     .tooltip(Tooltip::text("pi-warden status, notices and confirmations"))
                     .child(
                         div()
@@ -199,7 +225,7 @@ impl Warden {
                             .bg(level.color(&colors)),
                     ),
             )
-            .when(unread > 0, |this| {
+            .when(unread > 0 && interactive, |this| {
                 this.child(
                     Label::new(unread.to_string())
                         .size(LabelSize::XSmall)
@@ -348,7 +374,7 @@ impl Warden {
 
     /// The popover, anchored above the dot like the usage popover above its ring.
     pub fn render_anchored(&self, cx: &mut Context<ChatView>) -> Option<AnyElement> {
-        self.open.then(|| {
+        (self.open && self.interactive()).then(|| {
             let popover = self.render_popover(cx);
             div()
                 .absolute()
@@ -365,5 +391,32 @@ impl Warden {
                 )
                 .into_any_element()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_amber_and_red_dots_open() {
+        let mut warden = Warden::default();
+        assert!(!warden.interactive());
+        warden.apply_widget(&json!({ "widgetLines": ["success", "ALLOW read"] }));
+        assert!(!warden.interactive());
+        warden.toggle();
+        assert!(!warden.open);
+        warden.apply_widget(&json!({ "widgetLines": ["warning", "WARN taint"] }));
+        assert!(warden.interactive());
+        warden.toggle();
+        assert!(warden.open);
+        // Back to green: an open popover closes itself.
+        warden.apply_widget(&json!({ "widgetLines": ["success", "ALLOW read"] }));
+        assert!(!warden.open);
+        // A pending confirmation is always reviewable.
+        warden.push_confirm(&json!({ "id": "c1", "title": "warden", "message": "hold" }));
+        assert!(warden.interactive());
+        warden.clear_confirm();
+        assert!(!warden.interactive());
     }
 }

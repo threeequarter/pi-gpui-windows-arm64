@@ -3693,7 +3693,7 @@ impl ChatView {
         let activity_height = ui_px(cx, 22.);
         let warden_popover = self.warden.render_anchored(cx);
         let subagents_popover = self.subagents.render_anchored(cx);
-        let todos_popover = self.todos.render_anchored(cx);
+        let todos_popover = self.todos.render_anchored(window, cx);
         let activity_line = div()
             .relative()
             .flex_none()

@@ -3,7 +3,10 @@
 //! unfinished. Each opens a popover carrying the lines the bridge publishes,
 //! replacing the widget cards these two widgets used to render.
 
-use gpui::{AnyElement, Context, Corner, MouseButton, anchored, deferred, div, px};
+use gpui::{
+    AnyElement, Context, Corner, Hsla, MouseButton, SharedString, TextRun, Window, anchored,
+    deferred, div, font, px,
+};
 use serde_json::Value;
 
 use super::ChatView;
@@ -35,13 +38,14 @@ fn string_lines(record: &Value) -> Vec<String> {
 fn popover(
     cx: &mut Context<ChatView>,
     id: &'static str,
+    width: gpui::Pixels,
     body: AnyElement,
     close: impl Fn(&mut ChatView) -> bool + 'static,
 ) -> AnyElement {
     let colors = cx.theme().colors.clone();
     v_flex()
         .id(id)
-        .w(px(360.))
+        .w(width)
         .max_h(px(420.))
         .overflow_y_scroll()
         .p(px(14.))
@@ -98,13 +102,6 @@ fn status_lines(lines: &[StyledLine], cx: &mut Context<ChatView>) -> AnyElement 
         .into_any_element()
 }
 
-fn empty_note(text: &str) -> AnyElement {
-    Label::new(text.to_string())
-        .size(LabelSize::Small)
-        .color(Color::Muted)
-        .into_any_element()
-}
-
 /// One live subagent run: the widget key and its rendered status lines.
 struct Run {
     key: String,
@@ -139,6 +136,9 @@ impl Subagents {
             }),
             None => {}
         }
+        if self.runs.is_empty() {
+            self.open = false;
+        }
     }
 
     pub fn toggle(&mut self) {
@@ -151,7 +151,8 @@ impl Subagents {
 
     pub fn render_indicator(&self, cx: &mut Context<ChatView>) -> AnyElement {
         let count = self.runs.len();
-        let color = if count > 0 {
+        let interactive = count > 0;
+        let color = if interactive {
             Color::Default
         } else {
             Color::Muted
@@ -162,16 +163,18 @@ impl Subagents {
             .id("subagents-indicator")
             .gap(px(3.))
             .p(px(4.))
-            .cursor_pointer()
-            .when(open, |this| this.bg(colors.ghost_element_selected))
-            .hover(|style| style.bg(colors.ghost_element_hover))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.warden.close();
-                this.todos.close();
-                this.subagents.toggle();
-                cx.notify();
-            }))
+            .when(interactive, |this| {
+                this.cursor_pointer()
+                    .when(open, |this| this.bg(colors.ghost_element_selected))
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.warden.close();
+                        this.todos.close();
+                        this.subagents.toggle();
+                        cx.notify();
+                    }))
+            })
             .tooltip(Tooltip::text("Subagent runs"))
             .child(
                 Label::new(count.to_string())
@@ -187,14 +190,11 @@ impl Subagents {
     }
 
     pub fn render_anchored(&self, cx: &mut Context<ChatView>) -> Option<AnyElement> {
-        if !self.open {
+        if !self.open || self.runs.is_empty() {
             return None;
         }
         let colors = cx.theme().colors.clone();
         let mut body = v_flex().gap(px(10.)).child(title("Subagents"));
-        if self.runs.is_empty() {
-            body = body.child(empty_note("No subagent runs."));
-        }
         for (index, run) in self.runs.iter().enumerate() {
             if index > 0 {
                 body = body.child(div().h(px(1.)).bg(colors.border_variant));
@@ -204,6 +204,7 @@ impl Subagents {
         Some(anchored_popover(popover(
             cx,
             "subagents-popover",
+            px(360.),
             body.into_any_element(),
             |this| this.subagents.close(),
         )))
@@ -226,10 +227,7 @@ impl Todos {
     pub fn apply(&mut self, record: &Value) {
         let raw = string_lines(record);
         let Some(summary) = raw.first() else {
-            *self = Self {
-                open: self.open,
-                ..Self::default()
-            };
+            *self = Self::default();
             return;
         };
         let mut parts = summary.split_whitespace();
@@ -260,6 +258,7 @@ impl Todos {
     }
 
     pub fn render_indicator(&self, cx: &mut Context<ChatView>) -> AnyElement {
+        let interactive = !self.lines.is_empty();
         let color = if self.active {
             Color::Accent
         } else {
@@ -275,37 +274,80 @@ impl Todos {
         div()
             .id("todos-indicator")
             .p(px(4.))
-            .cursor_pointer()
-            .when(open, |this| this.bg(colors.ghost_element_selected))
-            .hover(|style| style.bg(colors.ghost_element_hover))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.warden.close();
-                this.subagents.close();
-                this.todos.toggle();
-                cx.notify();
-            }))
+            .when(interactive, |this| {
+                this.cursor_pointer()
+                    .when(open, |this| this.bg(colors.ghost_element_selected))
+                    .hover(|style| style.bg(colors.ghost_element_hover))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.warden.close();
+                        this.subagents.close();
+                        this.todos.toggle();
+                        cx.notify();
+                    }))
+            })
             .tooltip(Tooltip::text(tooltip))
             .child(Label::new("TODO").size(LabelSize::Small).color(color))
             .into_any_element()
     }
 
-    pub fn render_anchored(&self, cx: &mut Context<ChatView>) -> Option<AnyElement> {
-        if !self.open {
+    pub fn render_anchored(
+        &self,
+        window: &Window,
+        cx: &mut Context<ChatView>,
+    ) -> Option<AnyElement> {
+        if !self.open || self.lines.is_empty() {
             return None;
         }
-        let mut body = v_flex().gap(px(10.)).child(title("Todos"));
-        if self.lines.is_empty() {
-            body = body.child(empty_note("No tasks."));
-        } else {
-            body = body.child(status_lines(&self.lines, cx));
-        }
+        let width = self.popover_width(window, cx);
+        let body = v_flex()
+            .gap(px(10.))
+            .child(title("Todos"))
+            .child(status_lines(&self.lines, cx));
         Some(anchored_popover(popover(
             cx,
             "todos-popover",
+            width,
             body.into_any_element(),
             |this| this.todos.close(),
         )))
+    }
+
+    /// Wide enough for the longest row to stay a one-liner: measure the lines
+    /// in the buffer font, add the popover padding and a slack for fallback
+    /// glyphs, and cap at the chat column width so a very long subject still
+    /// wraps instead of overflowing the window.
+    fn popover_width(&self, window: &Window, cx: &mut Context<ChatView>) -> gpui::Pixels {
+        let settings = Settings::get(cx);
+        let font = font(settings.buffer_font_family.clone());
+        let text_system = window.text_system();
+        let mut widest = 0.0f32;
+        for line in &self.lines {
+            if line.text.is_empty() {
+                continue;
+            }
+            let run = TextRun {
+                len: line.text.len(),
+                font: font.clone(),
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let width = text_system
+                .shape_line(
+                    SharedString::from(line.text.clone()),
+                    px(settings.buffer_font_size),
+                    &[run],
+                    None,
+                )
+                .width;
+            widest = widest.max(f32::from(width));
+        }
+        let cap = (f32::from(window.viewport_size().width) - 40.)
+            .min(super::CONTENT_MAX_WIDTH)
+            .max(360.);
+        px((widest + 40.).clamp(360., cap))
     }
 }
 
@@ -348,5 +390,22 @@ mod tests {
         subagents.apply(&json!({ "widgetKey": "subagents:w1", "widgetLines": [] }));
         assert_eq!(subagents.runs.len(), 1);
         assert_eq!(subagents.runs[0].key, "subagents:w2");
+    }
+
+    #[test]
+    fn idle_indicators_close_their_popovers() {
+        let mut subagents = Subagents::default();
+        subagents.apply(&json!({ "widgetKey": "subagents:w1", "widgetLines": ["w1 running"] }));
+        subagents.toggle();
+        assert!(subagents.open);
+        subagents.apply(&json!({ "widgetKey": "subagents:w1", "widgetLines": [] }));
+        assert!(!subagents.open);
+
+        let mut todos = Todos::default();
+        todos.apply(&json!({ "widgetKey": "rpiv-todos", "widgetLines": ["active 0/1", "row"] }));
+        todos.toggle();
+        assert!(todos.open);
+        todos.apply(&json!({ "widgetKey": "rpiv-todos", "widgetLines": [] }));
+        assert!(!todos.open);
     }
 }
