@@ -41,7 +41,8 @@ impl Level {
     fn color(self, colors: &crate::ui::ThemeColors) -> Hsla {
         match self {
             Self::Muted => gpui::rgb(IDLE_DOT_GRAY).into(),
-            Self::Success => colors.success,
+            // A passing verdict stays quiet next to the other indicators.
+            Self::Success => colors.success.opacity(0.6),
             Self::Warning => colors.warning,
             Self::Error => colors.error,
         }

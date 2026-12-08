@@ -3,7 +3,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    App, AvailableSpace, Bounds, Element, ElementId, FontWeight, GlobalElementId,
+    App, AvailableSpace, Bounds, Element, ElementId, FontWeight, GlobalElementId, Hsla,
     InspectorElementId, LayoutId, Pixels, SharedString, Size, Window, WrappedLine, div, prelude::*,
     pulsating_between, px,
 };
@@ -57,6 +57,7 @@ pub struct Label {
     text: SharedString,
     size: LabelSize,
     color: Color,
+    color_override: Option<Hsla>,
     weight: Option<FontWeight>,
     italic: bool,
     truncate: bool,
@@ -70,6 +71,7 @@ impl Label {
             text: text.into(),
             size: LabelSize::default(),
             color: Color::default(),
+            color_override: None,
             weight: None,
             italic: false,
             truncate: false,
@@ -85,6 +87,12 @@ impl Label {
 
     pub fn color(mut self, color: Color) -> Self {
         self.color = color;
+        self
+    }
+
+    /// Overrides the semantic color with an exact value.
+    pub fn custom_color(mut self, color: Hsla) -> Self {
+        self.color_override = Some(color);
         self
     }
 
@@ -133,7 +141,7 @@ impl RenderOnce for Label {
         div()
             .text_size(self.size.pixels(cx))
             .line_height(self.size.line_height(cx))
-            .text_color(self.color.text(cx))
+            .text_color(self.color_override.unwrap_or_else(|| self.color.text(cx)))
             .when_some(self.weight, |this, weight| this.font_weight(weight))
             .when(self.italic, |this| this.italic())
             .when(self.monospace, |this| {

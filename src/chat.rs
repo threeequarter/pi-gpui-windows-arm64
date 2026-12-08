@@ -2761,6 +2761,11 @@ impl ChatView {
         let Some(row) = self.rows.get(index) else {
             return div().into_any_element();
         };
+        // A subagent run lives in the composer's indicator and popover, so its
+        // tool call leaves no card in the transcript.
+        if matches!(row, Row::Tool { name, .. } if name == "subagent") {
+            return div().into_any_element();
+        }
         let colors = cx.theme().colors.clone();
         let answer = match row {
             Row::Assistant { text, .. } if !text.is_empty() => {
@@ -3692,7 +3697,7 @@ impl ChatView {
 
         let activity_height = ui_px(cx, 22.);
         let warden_popover = self.warden.render_anchored(cx);
-        let subagents_popover = self.subagents.render_anchored(cx);
+        let subagents_popover = self.subagents.render_anchored(window, cx);
         let todos_popover = self.todos.render_anchored(window, cx);
         let activity_line = div()
             .relative()
@@ -3710,21 +3715,19 @@ impl ChatView {
                     })
                     .child(div().flex_1())
                     .child(
+                        // One anchor for all three popovers so their right edges
+                        // line up with the rightmost (TODO) indicator.
                         div()
                             .relative()
-                            .child(self.subagents.render_indicator(cx))
-                            .when_some(subagents_popover, |this, popover| this.child(popover)),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .child(self.warden.render_dot(cx))
-                            .when_some(warden_popover, |this, popover| this.child(popover)),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .child(self.todos.render_indicator(cx))
+                            .child(
+                                h_flex()
+                                    .gap(px(6.))
+                                    .child(self.subagents.render_indicator(cx))
+                                    .child(self.warden.render_dot(cx))
+                                    .child(self.todos.render_indicator(cx)),
+                            )
+                            .when_some(subagents_popover, |this, popover| this.child(popover))
+                            .when_some(warden_popover, |this, popover| this.child(popover))
                             .when_some(todos_popover, |this, popover| this.child(popover)),
                     ),
             );

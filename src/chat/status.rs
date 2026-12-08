@@ -15,6 +15,10 @@ use super::widgets::render_line;
 use crate::settings::{Settings, THEME_LIGHT};
 use crate::ui::prelude::*;
 
+/// Active TODO label color: pi's TUI accent, the same purple-ish dark blue the
+/// bridge emits for the popover lines, so the indicator matches its popover.
+const TODO_ACTIVE_COLOR: u32 = 0x645b81;
+
 /// The raw `widgetLines` strings, trailing empty lines dropped like the cards do.
 fn string_lines(record: &Value) -> Vec<String> {
     let mut lines: Vec<String> = record["widgetLines"]
@@ -50,9 +54,8 @@ fn popover(
         .overflow_y_scroll()
         .p(px(14.))
         .border_1()
-        .border_color(colors.border)
-        .bg(colors.elevated_surface_background)
-        .shadow_lg()
+        .border_color(colors.border_variant)
+        .bg(colors.panel_background)
         .occlude()
         .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
             if close(this) {
@@ -92,8 +95,7 @@ fn title(text: &str) -> AnyElement {
 fn status_lines(lines: &[StyledLine], cx: &mut Context<ChatView>) -> AnyElement {
     let settings = Settings::get(cx);
     let theme = cx.theme();
-    let contrast =
-        (theme.name.as_ref() == THEME_LIGHT).then_some(theme.colors.elevated_surface_background);
+    let contrast = (theme.name.as_ref() == THEME_LIGHT).then_some(theme.colors.panel_background);
     v_flex()
         .gap(px(4.))
         .font_family(settings.buffer_font_family.clone())
@@ -189,7 +191,11 @@ impl Subagents {
             .into_any_element()
     }
 
-    pub fn render_anchored(&self, cx: &mut Context<ChatView>) -> Option<AnyElement> {
+    pub fn render_anchored(
+        &self,
+        window: &Window,
+        cx: &mut Context<ChatView>,
+    ) -> Option<AnyElement> {
         if !self.open || self.runs.is_empty() {
             return None;
         }
@@ -201,10 +207,15 @@ impl Subagents {
             }
             body = body.child(status_lines(&run.lines, cx));
         }
+        let width = popover_width(
+            self.runs.iter().flat_map(|run| run.lines.iter()),
+            window,
+            cx,
+        );
         Some(anchored_popover(popover(
             cx,
             "subagents-popover",
-            px(360.),
+            width,
             body.into_any_element(),
             |this| this.subagents.close(),
         )))
@@ -259,10 +270,14 @@ impl Todos {
 
     pub fn render_indicator(&self, cx: &mut Context<ChatView>) -> AnyElement {
         let interactive = !self.lines.is_empty();
-        let color = if self.active {
-            Color::Accent
+        let label = if self.active {
+            Label::new("TODO")
+                .size(LabelSize::Small)
+                .custom_color(gpui::rgb(TODO_ACTIVE_COLOR).into())
         } else {
-            Color::Muted
+            Label::new("TODO")
+                .size(LabelSize::Small)
+                .color(Color::Muted)
         };
         let colors = cx.theme().colors.clone();
         let open = self.open;
@@ -287,7 +302,7 @@ impl Todos {
                     }))
             })
             .tooltip(Tooltip::text(tooltip))
-            .child(Label::new("TODO").size(LabelSize::Small).color(color))
+            .child(label)
             .into_any_element()
     }
 
@@ -299,7 +314,7 @@ impl Todos {
         if !self.open || self.lines.is_empty() {
             return None;
         }
-        let width = self.popover_width(window, cx);
+        let width = popover_width(self.lines.iter(), window, cx);
         let body = v_flex()
             .gap(px(10.))
             .child(title("Todos"))
@@ -312,43 +327,47 @@ impl Todos {
             |this| this.todos.close(),
         )))
     }
+}
 
-    /// Wide enough for the longest row to stay a one-liner: measure the lines
-    /// in the buffer font, add the popover padding and a slack for fallback
-    /// glyphs, and cap at the chat column width so a very long subject still
-    /// wraps instead of overflowing the window.
-    fn popover_width(&self, window: &Window, cx: &mut Context<ChatView>) -> gpui::Pixels {
-        let settings = Settings::get(cx);
-        let font = font(settings.buffer_font_family.clone());
-        let text_system = window.text_system();
-        let mut widest = 0.0f32;
-        for line in &self.lines {
-            if line.text.is_empty() {
-                continue;
-            }
-            let run = TextRun {
-                len: line.text.len(),
-                font: font.clone(),
-                color: Hsla::default(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let width = text_system
-                .shape_line(
-                    SharedString::from(line.text.clone()),
-                    px(settings.buffer_font_size),
-                    &[run],
-                    None,
-                )
-                .width;
-            widest = widest.max(f32::from(width));
+/// Wide enough for the longest row to stay a one-liner: measure the lines
+/// in the buffer font, add the popover padding and a slack for fallback
+/// glyphs, and cap at the chat column width so a very long subject still
+/// wraps instead of overflowing the window.
+fn popover_width<'a>(
+    lines: impl Iterator<Item = &'a StyledLine>,
+    window: &Window,
+    cx: &mut Context<ChatView>,
+) -> gpui::Pixels {
+    let settings = Settings::get(cx);
+    let font = font(settings.buffer_font_family.clone());
+    let text_system = window.text_system();
+    let mut widest = 0.0f32;
+    for line in lines {
+        if line.text.is_empty() {
+            continue;
         }
-        let cap = (f32::from(window.viewport_size().width) - 40.)
-            .min(super::CONTENT_MAX_WIDTH)
-            .max(360.);
-        px((widest + 40.).clamp(360., cap))
+        let run = TextRun {
+            len: line.text.len(),
+            font: font.clone(),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let width = text_system
+            .shape_line(
+                SharedString::from(line.text.clone()),
+                px(settings.buffer_font_size),
+                &[run],
+                None,
+            )
+            .width;
+        widest = widest.max(f32::from(width));
     }
+    let cap = (f32::from(window.viewport_size().width) - 40.)
+        .min(super::CONTENT_MAX_WIDTH)
+        .max(360.);
+    px((widest + 40.).clamp(360., cap))
 }
 
 #[cfg(test)]
