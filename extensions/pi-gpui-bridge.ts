@@ -438,14 +438,27 @@ function renderTodos(theme: any): string[] {
 	return lines;
 }
 
+/**
+ * Summary token for the composer-row TODO indicator: `active` while any
+ * task is unfinished, plus the done/total counts. Prepend it to the lines;
+ * the GUI splits it off before rendering the rows.
+ */
+function todoSummary(): string {
+	const tasks = (todoState?.tasks ?? []).filter((t) => t.status !== "deleted");
+	const completed = tasks.filter((t) => t.status === "completed").length;
+	const unfinished = tasks.some((t) => t.status !== "completed");
+	return `${unfinished ? "active" : "idle"} ${completed}/${tasks.length}`;
+}
+
 function publishTodos(ui: any): void {
 	const host = todoHosts.get(ui);
 	if (!host || todoInterceptOff) return;
 	const lines = renderTodos(host.theme);
-	const serialized = JSON.stringify(lines);
+	const payload = lines.length > 0 ? [todoSummary(), ...lines] : undefined;
+	const serialized = JSON.stringify(payload);
 	if (serialized === host.published) return;
 	host.published = serialized;
-	host.publish(lines.length > 0 ? lines : undefined);
+	host.publish(payload);
 }
 
 function latestAssistantUsage(branch: any[]) {

@@ -185,6 +185,8 @@ impl Warden {
                     .hover(|style| style.bg(colors.ghost_element_hover))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(cx.listener(|this, _, _, cx| {
+                        this.subagents.close();
+                        this.todos.close();
                         this.warden.toggle();
                         cx.notify();
                     }))
@@ -229,7 +231,11 @@ impl Warden {
                             .style(ButtonStyle::Tinted(TintColor::Accent))
                             .size(ButtonSize::Compact)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.answer_warden_confirm(&approve_id, json!({ "confirmed": true }), cx);
+                                this.answer_warden_confirm(
+                                    &approve_id,
+                                    json!({ "confirmed": true }),
+                                    cx,
+                                );
                             })),
                     )
                     .child(
@@ -237,7 +243,11 @@ impl Warden {
                             .style(ButtonStyle::Tinted(TintColor::Error))
                             .size(ButtonSize::Compact)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.answer_warden_confirm(&deny_id, json!({ "confirmed": false }), cx);
+                                this.answer_warden_confirm(
+                                    &deny_id,
+                                    json!({ "confirmed": false }),
+                                    cx,
+                                );
                             })),
                     );
             } else {

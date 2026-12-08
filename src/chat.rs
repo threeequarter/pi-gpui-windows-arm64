@@ -8,10 +8,11 @@ mod mention;
 mod overlays;
 mod scrollbar;
 mod slash;
+mod status;
 mod tree;
 mod usage;
-mod widgets;
 mod warden;
+mod widgets;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -469,6 +470,8 @@ pub struct ChatView {
     usage_extra: Option<usage::Extra>,
     widgets: widgets::Widgets,
     warden: warden::Warden,
+    subagents: status::Subagents,
+    todos: status::Todos,
     /// Free tokens below which pi compacts, `None` when auto-compaction is off.
     compaction_reserve: Option<u64>,
     usage_open: bool,
@@ -600,6 +603,8 @@ impl ChatView {
             usage_extra: None,
             widgets: widgets::Widgets::default(),
             warden: warden::Warden::default(),
+            subagents: status::Subagents::default(),
+            todos: status::Todos::default(),
             compaction_reserve: None,
             usage_open: false,
             usage_closed_at: None,
@@ -730,6 +735,8 @@ impl ChatView {
         self.running = false;
         self.widgets.clear();
         self.warden = warden::Warden::default();
+        self.subagents = status::Subagents::default();
+        self.todos = status::Todos::default();
         let spawned = pi::spawn_pi(
             &self.installation,
             &self.workspace,
@@ -791,6 +798,8 @@ impl ChatView {
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         self.warden.close();
+        self.subagents.close();
+        self.todos.close();
         if self.dialog.is_some() {
             let text = self.composer.read(cx).submit_text();
             if self.submit_to_dialog(&text, cx) {
@@ -2544,14 +2553,21 @@ impl ChatView {
                 }
             }
             "setStatus" if self.bootstrap_signaled(record) => {}
-            "setWidget" => {
-                if record["widgetKey"].as_str() == Some("pi-warden-status") {
+            "setWidget" => match record["widgetKey"].as_str() {
+                Some("pi-warden-status") => {
                     self.warden.apply_widget(record);
                     cx.notify();
-                } else {
-                    self.widgets.apply(record);
                 }
-            }
+                Some("rpiv-todos") => {
+                    self.todos.apply(record);
+                    cx.notify();
+                }
+                Some(key) if key.starts_with("subagents:") => {
+                    self.subagents.apply(record);
+                    cx.notify();
+                }
+                _ => self.widgets.apply(record),
+            },
             // Other statuses, setTitle: no UI for them yet.
             _ => {}
         }
@@ -3676,6 +3692,8 @@ impl ChatView {
 
         let activity_height = ui_px(cx, 22.);
         let warden_popover = self.warden.render_anchored(cx);
+        let subagents_popover = self.subagents.render_anchored(cx);
+        let todos_popover = self.todos.render_anchored(cx);
         let activity_line = div()
             .relative()
             .flex_none()
@@ -3691,9 +3709,25 @@ impl ChatView {
                             .child(LoadingLabel::new(activity).size(LabelSize::Small))
                     })
                     .child(div().flex_1())
-                    .child(self.warden.render_dot(cx)),
-            )
-            .when_some(warden_popover, |this, popover| this.child(popover));
+                    .child(
+                        div()
+                            .relative()
+                            .child(self.subagents.render_indicator(cx))
+                            .when_some(subagents_popover, |this, popover| this.child(popover)),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(self.warden.render_dot(cx))
+                            .when_some(warden_popover, |this, popover| this.child(popover)),
+                    )
+                    .child(
+                        div()
+                            .relative()
+                            .child(self.todos.render_indicator(cx))
+                            .when_some(todos_popover, |this, popover| this.child(popover)),
+                    ),
+            );
 
         let send_tooltip = if self.running {
             "Steer the run"

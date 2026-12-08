@@ -78,6 +78,7 @@ icons! {
     Plus => "plus",
     Refresh => "refresh",
     Restore => "restore",
+    Robot => "robot",
     Scissors => "scissors",
     Settings => "settings",
     Sparkle => "sparkle",
