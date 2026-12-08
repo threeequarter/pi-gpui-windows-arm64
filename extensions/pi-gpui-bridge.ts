@@ -167,6 +167,28 @@ function hostComponentWidgets(ui: any) {
 				return;
 			}
 		}
+		if (key === WARDEN_WIDGET_KEY) {
+			// Warden's status line becomes the composer-row dot, not a card: host the
+			// component but publish a level token plus the raw lines under a reserved key.
+			hosts.get(WARDEN_STATUS_KEY)?.dispose();
+			hosts.delete(WARDEN_STATUS_KEY);
+			if (content === undefined) {
+				forward(WARDEN_STATUS_KEY, undefined, options);
+				return;
+			}
+			const publish = (lines: string[]) => forward(WARDEN_STATUS_KEY, [wardenLevel(lines), ...lines], options);
+			if (typeof content !== "function") {
+				publish(content as string[]);
+				return;
+			}
+			try {
+				hosts.set(WARDEN_STATUS_KEY, hostWidget(content, theme, publish));
+			} catch (error) {
+				console.error(`pi-gpui: warden status failed to start: ${error}`);
+				forward(WARDEN_STATUS_KEY, undefined, options);
+			}
+			return;
+		}
 		hosts.get(key)?.dispose();
 		hosts.delete(key);
 		if (typeof content !== "function") {
@@ -230,6 +252,61 @@ function styledTheme(theme: any) {
 // Persistent todos: state mirrors rpiv-todo's persisted snapshots.
 // ---------------------------------------------------------------------------
 const TODO_WIDGET_KEY = "rpiv-todos";
+const WARDEN_WIDGET_KEY = "pi-warden";
+const WARDEN_STATUS_KEY = "pi-warden-status";
+
+/** Verdict chips warden renders, longest first; mirrors its LEVEL_COLOR families. */
+const WARDEN_CHIPS: Array<[string, string]> = [
+	["stopped, recovering", "error"],
+	["possible credentials", "warning"],
+	["appended silently", "muted"],
+	["false claim", "error"],
+	["confirm", "error"],
+	["deny", "error"],
+	["stuck", "error"],
+	["stopped", "error"],
+	["error", "error"],
+	["unverified", "warning"],
+	["nudged", "warning"],
+	["reported", "warning"],
+	["violation", "warning"],
+	["warn", "warning"],
+	["wake", "warning"],
+	["allow", "success"],
+	["ok", "success"],
+	["skipped", "muted"],
+	["silent", "muted"],
+];
+const WARDEN_SEVERITY: Record<string, number> = { muted: 0, success: 1, warning: 2, error: 3 };
+
+/** The worst verdict chip across the rendered status lines, as a level token. */
+function wardenLevel(lines: string[]): string {
+	let worst = "";
+	const consider = (level: string) => {
+		if (WARDEN_SEVERITY[level] > (WARDEN_SEVERITY[worst] ?? -1)) worst = level;
+	};
+	for (const line of lines) {
+		const text = line.replace(/\x1b\[[0-9;]*m/g, "").trimStart().toUpperCase();
+		let matched = false;
+		for (const [chip, level] of WARDEN_CHIPS) {
+			const upper = chip.toUpperCase();
+			const matches = text.startsWith(upper) && (text.length === upper.length || text[upper.length] === " ");
+			if (!matches) continue;
+			consider(level);
+			matched = true;
+			break;
+		}
+		if (matched) continue;
+		// Live mode can show a notice line with no verdict chip; the guard names its severity.
+		const guard = text.split(/\s+/)[0] ?? "";
+		if (guard === "SECURITY" || guard === "NOTICE" || /INJECTION|TAINT|CREDENTIAL/.test(text)) {
+			consider("warning");
+		} else {
+			consider("muted");
+		}
+	}
+	return worst;
+}
 const TODO_STATE_ENTRY = "rpiv-todo-state";
 const TODO_STATUSES = new Set(["pending", "in_progress", "completed", "deleted"]);
 

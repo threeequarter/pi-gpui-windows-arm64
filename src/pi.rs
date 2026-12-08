@@ -414,7 +414,9 @@ pub fn spawn_pi(
     }
     command
         .current_dir(workspace)
-        .env("PATH", path_with_executable_dir(&installation.executable));
+        .env("PATH", path_with_executable_dir(&installation.executable))
+        // Perimeter-local MCP servers warden's taint firewall should not treat as untrusted input.
+        .env("PI_WARDEN_TRUSTED_MCP", "mcp__memory_mcp__,mcp__track_nc__");
     JsonlProcess::spawn(&mut command)
 }
 

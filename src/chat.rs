@@ -11,6 +11,7 @@ mod slash;
 mod tree;
 mod usage;
 mod widgets;
+mod warden;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -467,6 +468,7 @@ pub struct ChatView {
     usage_stats: Option<usage::Stats>,
     usage_extra: Option<usage::Extra>,
     widgets: widgets::Widgets,
+    warden: warden::Warden,
     /// Free tokens below which pi compacts, `None` when auto-compaction is off.
     compaction_reserve: Option<u64>,
     usage_open: bool,
@@ -597,6 +599,7 @@ impl ChatView {
             usage_stats: None,
             usage_extra: None,
             widgets: widgets::Widgets::default(),
+            warden: warden::Warden::default(),
             compaction_reserve: None,
             usage_open: false,
             usage_closed_at: None,
@@ -726,6 +729,7 @@ impl ChatView {
         self._events_task = Task::ready(());
         self.running = false;
         self.widgets.clear();
+        self.warden = warden::Warden::default();
         let spawned = pi::spawn_pi(
             &self.installation,
             &self.workspace,
@@ -786,6 +790,7 @@ impl ChatView {
     }
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
+        self.warden.close();
         if self.dialog.is_some() {
             let text = self.composer.read(cx).submit_text();
             if self.submit_to_dialog(&text, cx) {
@@ -954,6 +959,7 @@ impl ChatView {
                 self.running = false;
                 self.pending_prompt = false;
                 self.close_dialog(dialog::DialogState::Closed, changed, cx);
+                self.warden.clear_confirm();
                 self.queued_dialog_answer = None;
                 self.finish_streaming(changed);
                 self.request_stats();
@@ -2481,10 +2487,19 @@ impl ChatView {
         changed: &mut Vec<usize>,
         cx: &mut Context<Self>,
     ) {
+        let method = record["method"].as_str().unwrap_or_default();
+        if matches!(method, "confirm" | "select")
+            && record["title"]
+                .as_str()
+                .is_some_and(|title| title.starts_with("warden"))
+        {
+            self.warden.push_confirm(record);
+            cx.notify();
+            return;
+        }
         if self.open_dialog(record, changed, cx) {
             return;
         }
-        let method = record["method"].as_str().unwrap_or_default();
         match method {
             "notify" => {
                 let tone = match record["notifyType"].as_str() {
@@ -2496,6 +2511,11 @@ impl ChatView {
                 if text.starts_with("MCP servers need attention:") {
                     eprintln!("pi-gpui: {text}");
                     cx.emit(ChatEvent::McpAttention);
+                } else if is_warden_startup_notice(&text) {
+                    eprintln!("pi-gpui: {text}");
+                } else if text.starts_with("warden:") || text.starts_with("pi-warden:") {
+                    self.warden.push_notice(tone, text);
+                    cx.notify();
                 } else if !self.take_mcp_reconnect_notice(tone, &text) {
                     self.push_notice(tone, text);
                 }
@@ -2524,7 +2544,14 @@ impl ChatView {
                 }
             }
             "setStatus" if self.bootstrap_signaled(record) => {}
-            "setWidget" => self.widgets.apply(record),
+            "setWidget" => {
+                if record["widgetKey"].as_str() == Some("pi-warden-status") {
+                    self.warden.apply_widget(record);
+                    cx.notify();
+                } else {
+                    self.widgets.apply(record);
+                }
+            }
             // Other statuses, setTitle: no UI for them yet.
             _ => {}
         }
@@ -3648,6 +3675,7 @@ impl ChatView {
         let has_text = !self.composer.read(cx).text().trim().is_empty();
 
         let activity_height = ui_px(cx, 22.);
+        let warden_popover = self.warden.render_anchored(cx);
         let activity_line = div()
             .relative()
             .flex_none()
@@ -3661,8 +3689,11 @@ impl ChatView {
                     .when_some(self.activity(), |this, activity| {
                         this.child(Spinner::new().size(IconSize::XSmall).color(Color::Accent))
                             .child(LoadingLabel::new(activity).size(LabelSize::Small))
-                    }),
-            );
+                    })
+                    .child(div().flex_1())
+                    .child(self.warden.render_dot(cx)),
+            )
+            .when_some(warden_popover, |this, popover| this.child(popover));
 
         let send_tooltip = if self.running {
             "Steer the run"
@@ -4136,6 +4167,14 @@ fn history_rows(messages: &[Value]) -> Vec<Row> {
         }
     }
     rows
+}
+
+/// Warden's once-per-session startup notices report configuration state, not findings;
+/// keep them in the log like the MCP attention notices.
+fn is_warden_startup_notice(text: &str) -> bool {
+    text.starts_with("warden: Jev judgments are off")
+        || text.starts_with("No pi-warden.md or rules.files entry here.")
+        || text.starts_with("No rules file detected (")
 }
 
 fn is_displayed_custom(message: &Value) -> bool {

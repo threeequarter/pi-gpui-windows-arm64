@@ -157,7 +157,7 @@ impl Widgets {
     }
 }
 
-fn render_line(line: &StyledLine, wrap: bool, contrast_surface: Option<Hsla>) -> AnyElement {
+pub(super) fn render_line(line: &StyledLine, wrap: bool, contrast_surface: Option<Hsla>) -> AnyElement {
     let text = if line.text.is_empty() {
         StyledText::new(" ")
     } else {

@@ -290,6 +290,14 @@ impl ChatView {
         self.answer_dialog(json!({ "cancelled": true }), DialogState::Cancelled, cx);
     }
 
+    /// Answers a warden confirmation held in the status popover instead of a dialog row.
+    pub(super) fn answer_warden_confirm(&mut self, id: &str, response: Value, cx: &mut Context<Self>) {
+        if self.warden.take_confirm(id).is_some() {
+            self.respond_dialog(id, response);
+            cx.notify();
+        }
+    }
+
     fn pick_choice(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(dialog) = &self.dialog else {
             return;
