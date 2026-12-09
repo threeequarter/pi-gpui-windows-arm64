@@ -3,10 +3,7 @@
 //! unfinished. Each opens a popover carrying the lines the bridge publishes,
 //! replacing the widget cards these two widgets used to render.
 
-use gpui::{
-    AnyElement, Context, Corner, Hsla, MouseButton, SharedString, TextRun, Window, anchored,
-    deferred, div, font, px,
-};
+use gpui::{AnyElement, Context, Corner, MouseButton, StyledText, anchored, deferred, div, px};
 use serde_json::Value;
 
 use super::ChatView;
@@ -15,9 +12,8 @@ use super::widgets::render_line;
 use crate::settings::{Settings, THEME_LIGHT};
 use crate::ui::prelude::*;
 
-/// Active TODO label color: pi's TUI accent, the same purple-ish dark blue the
-/// bridge emits for the popover lines, so the indicator matches its popover.
-const TODO_ACTIVE_COLOR: u32 = 0x645b81;
+pub(super) const POPOVER_WIDTH: f32 = 360.;
+const SUBAGENT_PROMPT_PREFIX: &str = "prompt:";
 
 /// The raw `widgetLines` strings, trailing empty lines dropped like the cards do.
 fn string_lines(record: &Value) -> Vec<String> {
@@ -37,25 +33,22 @@ fn string_lines(record: &Value) -> Vec<String> {
     lines
 }
 
-/// The popover shell shared with the warden popover: anchored above its
-/// indicator, closed by an outside click.
 fn popover(
     cx: &mut Context<ChatView>,
     id: &'static str,
-    width: gpui::Pixels,
     body: AnyElement,
     close: impl Fn(&mut ChatView) -> bool + 'static,
 ) -> AnyElement {
     let colors = cx.theme().colors.clone();
     v_flex()
         .id(id)
-        .w(width)
+        .w(px(POPOVER_WIDTH))
         .max_h(px(420.))
         .overflow_y_scroll()
         .p(px(14.))
         .border_1()
         .border_color(colors.border_variant)
-        .bg(colors.panel_background)
+        .bg(colors.editor_background)
         .occlude()
         .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
             if close(this) {
@@ -83,31 +76,29 @@ fn anchored_popover(popover: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn title(text: &str) -> AnyElement {
-    Label::new(text.to_string())
-        .size(LabelSize::Small)
-        .color(Color::Placeholder)
-        .into_any_element()
-}
-
-/// ANSI lines in the buffer font, contrast-corrected on the light theme like
-/// the widget cards were.
-fn status_lines(lines: &[StyledLine], cx: &mut Context<ChatView>) -> AnyElement {
+fn status_lines(
+    lines: &[StyledLine],
+    prompt: Option<&str>,
+    cx: &mut Context<ChatView>,
+) -> AnyElement {
     let settings = Settings::get(cx);
     let theme = cx.theme();
-    let contrast = (theme.name.as_ref() == THEME_LIGHT).then_some(theme.colors.panel_background);
+    let contrast = (theme.name.as_ref() == THEME_LIGHT).then_some(theme.colors.editor_background);
     v_flex()
         .gap(px(4.))
         .font_family(settings.buffer_font_family.clone())
         .text_size(px(settings.buffer_font_size))
         .children(lines.iter().map(|line| render_line(line, true, contrast)))
+        .when_some(prompt, |this, prompt| {
+            this.child(div().child(StyledText::new(prompt.to_string())))
+        })
         .into_any_element()
 }
 
-/// One live subagent run: the widget key and its rendered status lines.
 struct Run {
     key: String,
     lines: Vec<StyledLine>,
+    prompt: Option<String>,
 }
 
 #[derive(Default)]
@@ -117,26 +108,36 @@ pub(super) struct Subagents {
 }
 
 impl Subagents {
-    /// A `setWidget` under a `subagents:<id>` key; no lines removes the run.
+    /// A `setWidget` under a `subagents:<id>` key; the tagged prompt is plain
+    /// text, unlike the ANSI stats. No lines removes the run.
     pub fn apply(&mut self, record: &Value) {
         let Some(key) = record["widgetKey"].as_str() else {
             return;
         };
-        let lines: Vec<StyledLine> = string_lines(record)
-            .iter()
-            .map(|line| ansi::parse(line))
-            .collect();
+        let mut raw = string_lines(record);
+        let prompt = raw
+            .get(1)
+            .and_then(|line| line.strip_prefix(SUBAGENT_PROMPT_PREFIX))
+            .map(str::to_string);
+        if prompt.is_some() {
+            raw.remove(1);
+        }
         let existing = self.runs.iter().position(|run| run.key == key);
-        match existing {
-            Some(index) if lines.is_empty() => {
+        if raw.is_empty() {
+            if let Some(index) = existing {
                 self.runs.remove(index);
             }
-            Some(index) => self.runs[index].lines = lines,
-            None if !lines.is_empty() => self.runs.push(Run {
+        } else {
+            let run = Run {
                 key: key.to_string(),
-                lines,
-            }),
-            None => {}
+                lines: raw.iter().map(|line| ansi::parse(line)).collect(),
+                prompt,
+            };
+            if let Some(index) = existing {
+                self.runs[index] = run;
+            } else {
+                self.runs.push(run);
+            }
         }
         if self.runs.is_empty() {
             self.open = false;
@@ -191,31 +192,21 @@ impl Subagents {
             .into_any_element()
     }
 
-    pub fn render_anchored(
-        &self,
-        window: &Window,
-        cx: &mut Context<ChatView>,
-    ) -> Option<AnyElement> {
+    pub fn render_anchored(&self, cx: &mut Context<ChatView>) -> Option<AnyElement> {
         if !self.open || self.runs.is_empty() {
             return None;
         }
         let colors = cx.theme().colors.clone();
-        let mut body = v_flex().gap(px(10.)).child(title("Subagents"));
+        let mut body = v_flex().gap(px(10.));
         for (index, run) in self.runs.iter().enumerate() {
             if index > 0 {
                 body = body.child(div().h(px(1.)).bg(colors.border_variant));
             }
-            body = body.child(status_lines(&run.lines, cx));
+            body = body.child(status_lines(&run.lines, run.prompt.as_deref(), cx));
         }
-        let width = popover_width(
-            self.runs.iter().flat_map(|run| run.lines.iter()),
-            window,
-            cx,
-        );
         Some(anchored_popover(popover(
             cx,
             "subagents-popover",
-            width,
             body.into_any_element(),
             |this| this.subagents.close(),
         )))
@@ -270,14 +261,10 @@ impl Todos {
 
     pub fn render_indicator(&self, cx: &mut Context<ChatView>) -> AnyElement {
         let interactive = !self.lines.is_empty();
-        let label = if self.active {
-            Label::new("TODO")
-                .size(LabelSize::Small)
-                .custom_color(gpui::rgb(TODO_ACTIVE_COLOR).into())
+        let color = if self.active {
+            Color::Default
         } else {
-            Label::new("TODO")
-                .size(LabelSize::Small)
-                .color(Color::Muted)
+            Color::Muted
         };
         let colors = cx.theme().colors.clone();
         let open = self.open;
@@ -302,72 +289,19 @@ impl Todos {
                     }))
             })
             .tooltip(Tooltip::text(tooltip))
-            .child(label)
+            .child(Label::new("TODO").size(LabelSize::Small).color(color))
             .into_any_element()
     }
 
-    pub fn render_anchored(
-        &self,
-        window: &Window,
-        cx: &mut Context<ChatView>,
-    ) -> Option<AnyElement> {
+    pub fn render_anchored(&self, cx: &mut Context<ChatView>) -> Option<AnyElement> {
         if !self.open || self.lines.is_empty() {
             return None;
         }
-        let width = popover_width(self.lines.iter(), window, cx);
-        let body = v_flex()
-            .gap(px(10.))
-            .child(title("Todos"))
-            .child(status_lines(&self.lines, cx));
-        Some(anchored_popover(popover(
-            cx,
-            "todos-popover",
-            width,
-            body.into_any_element(),
-            |this| this.todos.close(),
-        )))
+        let body = status_lines(&self.lines, None, cx);
+        Some(anchored_popover(popover(cx, "todos-popover", body, |this| {
+            this.todos.close()
+        })))
     }
-}
-
-/// Wide enough for the longest row to stay a one-liner: measure the lines
-/// in the buffer font, add the popover padding and a slack for fallback
-/// glyphs, and cap at the chat column width so a very long subject still
-/// wraps instead of overflowing the window.
-fn popover_width<'a>(
-    lines: impl Iterator<Item = &'a StyledLine>,
-    window: &Window,
-    cx: &mut Context<ChatView>,
-) -> gpui::Pixels {
-    let settings = Settings::get(cx);
-    let font = font(settings.buffer_font_family.clone());
-    let text_system = window.text_system();
-    let mut widest = 0.0f32;
-    for line in lines {
-        if line.text.is_empty() {
-            continue;
-        }
-        let run = TextRun {
-            len: line.text.len(),
-            font: font.clone(),
-            color: Hsla::default(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let width = text_system
-            .shape_line(
-                SharedString::from(line.text.clone()),
-                px(settings.buffer_font_size),
-                &[run],
-                None,
-            )
-            .width;
-        widest = widest.max(f32::from(width));
-    }
-    let cap = (f32::from(window.viewport_size().width) - 40.)
-        .min(super::CONTENT_MAX_WIDTH)
-        .max(360.);
-    px((widest + 40.).clamp(360., cap))
 }
 
 #[cfg(test)]

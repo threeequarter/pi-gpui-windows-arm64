@@ -6,6 +6,7 @@ use gpui::{AnyElement, Context, Corner, Hsla, MouseButton, anchored, deferred, d
 use serde_json::{Value, json};
 
 use super::ansi;
+use super::status::POPOVER_WIDTH;
 use super::widgets::render_line;
 use super::{ChatView, Tone};
 use crate::ui::prelude::*;
@@ -238,12 +239,6 @@ impl Warden {
 
     pub fn render_popover(&self, cx: &mut Context<ChatView>) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        let title = |text: &str| {
-            Label::new(text.to_string())
-                .size(LabelSize::Small)
-                .color(Color::Placeholder)
-                .into_any_element()
-        };
         let mut sections: Vec<AnyElement> = Vec::new();
 
         if let Some(confirm) = &self.confirm {
@@ -297,7 +292,6 @@ impl Warden {
             sections.push(
                 v_flex()
                     .gap(px(4.))
-                    .child(title("Confirmation"))
                     .child(
                         Label::new(confirm.title.clone())
                             .size(LabelSize::Small)
@@ -316,24 +310,29 @@ impl Warden {
         }
 
         if !self.lines.is_empty() {
-            let mut children = vec![title("Status")];
-            children.extend(
-                self.lines
-                    .iter()
-                    .map(|line| render_line(&ansi::parse(line), true, None)),
+            sections.push(
+                v_flex()
+                    .gap(px(4.))
+                    .children(
+                        self.lines
+                            .iter()
+                            .map(|line| render_line(&ansi::parse(line), true, None)),
+                    )
+                    .into_any_element(),
             );
-            sections.push(v_flex().gap(px(4.)).children(children).into_any_element());
         }
 
         if !self.notices.is_empty() {
-            let mut children = vec![title("Notifications")];
-            children.extend(self.notices.iter().rev().map(|notice| {
-                Label::new(notice.text.clone())
-                    .size(LabelSize::XSmall)
-                    .color(notice.level.label_color())
-                    .into_any_element()
-            }));
-            sections.push(v_flex().gap(px(4.)).children(children).into_any_element());
+            sections.push(
+                v_flex()
+                    .gap(px(4.))
+                    .children(self.notices.iter().rev().map(|notice| {
+                        Label::new(notice.text.clone())
+                            .size(LabelSize::XSmall)
+                            .color(notice.level.label_color())
+                    }))
+                    .into_any_element(),
+            );
         }
 
         if sections.is_empty() {
@@ -355,13 +354,13 @@ impl Warden {
 
         v_flex()
             .id("warden-popover")
-            .w(px(360.))
+            .w(px(POPOVER_WIDTH))
             .max_h(px(420.))
             .overflow_y_scroll()
             .p(px(14.))
             .border_1()
             .border_color(colors.border)
-            .bg(colors.elevated_surface_background)
+            .bg(colors.editor_background)
             .shadow_lg()
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {

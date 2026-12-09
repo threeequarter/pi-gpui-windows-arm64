@@ -2761,9 +2761,8 @@ impl ChatView {
         let Some(row) = self.rows.get(index) else {
             return div().into_any_element();
         };
-        // A subagent run lives in the composer's indicator and popover, so its
-        // tool call leaves no card in the transcript.
-        if matches!(row, Row::Tool { name, .. } if name == "subagent") {
+        // Subagent and TODO activity lives in the composer's popovers.
+        if matches!(row, Row::Tool { name, .. } if matches!(name.as_str(), "subagent" | "todo")) {
             return div().into_any_element();
         }
         let colors = cx.theme().colors.clone();
@@ -3697,8 +3696,8 @@ impl ChatView {
 
         let activity_height = ui_px(cx, 22.);
         let warden_popover = self.warden.render_anchored(cx);
-        let subagents_popover = self.subagents.render_anchored(window, cx);
-        let todos_popover = self.todos.render_anchored(window, cx);
+        let subagents_popover = self.subagents.render_anchored(cx);
+        let todos_popover = self.todos.render_anchored(cx);
         let activity_line = div()
             .relative()
             .flex_none()
