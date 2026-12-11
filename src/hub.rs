@@ -31,6 +31,7 @@ use crate::sessions::{self, SessionSummary};
 use crate::settings::{self, Settings, ui_px};
 use crate::text_input::TextInput;
 use crate::ui::AnimationTicker;
+use crate::ui::phase;
 use crate::ui::prelude::*;
 use crate::updater::{AutoUpdater, UpdateStatus};
 
@@ -1230,6 +1231,10 @@ impl HubView {
                         Some(&chat.view) != self.active_chat.as_ref()
                             && chat.view.read(cx).is_running()
                     })
+                    || entry.chats.iter().any(|chat| {
+                        let view = chat.view.read(cx);
+                        view.status() == ChatStatus::Ready && view.live_subagents() > 0
+                    })
             })
     }
 
@@ -1460,6 +1465,18 @@ impl HubView {
                 .color(Color::Accent)
                 .into_any_element(),
             ChatStatus::Stopped => Indicator::dot(Color::Error).into_any_element(),
+            ChatStatus::Ready if chat.live_subagents() > 0 => {
+                // Idle orchestrator, live background runs: a breathing robot.
+                let pulse = 1. - (2. * phase(std::time::Duration::from_millis(1200)) - 1.).abs();
+                div()
+                    .opacity(0.35 + 0.65 * pulse)
+                    .child(
+                        Icon::new(IconName::Robot)
+                            .size(IconSize::XSmall)
+                            .color(Color::Default),
+                    )
+                    .into_any_element()
+            }
             ChatStatus::Ready => Icon::new(IconName::Message)
                 .size(IconSize::XSmall)
                 .color(Color::Muted)

@@ -291,7 +291,12 @@ impl ChatView {
     }
 
     /// Answers a warden confirmation held in the status popover instead of a dialog row.
-    pub(super) fn answer_warden_confirm(&mut self, id: &str, response: Value, cx: &mut Context<Self>) {
+    pub(super) fn answer_warden_confirm(
+        &mut self,
+        id: &str,
+        response: Value,
+        cx: &mut Context<Self>,
+    ) {
         if self.warden.take_confirm(id).is_some() {
             self.respond_dialog(id, response);
             cx.notify();

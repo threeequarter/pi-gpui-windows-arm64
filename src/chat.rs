@@ -2562,7 +2562,9 @@ impl ChatView {
                     self.todos.apply(record);
                     cx.notify();
                 }
-                Some(key) if key.starts_with("subagents:") => {
+                Some(key)
+                    if key.starts_with("subagents:") || key.starts_with("subagents-done:") =>
+                {
                     self.subagents.apply(record);
                     cx.notify();
                 }
@@ -2710,6 +2712,11 @@ impl ChatView {
             }
             Connection::Ready(_) => ChatStatus::Ready,
         }
+    }
+
+    /// Live background runs, for the tab bar's robot marker.
+    pub fn live_subagents(&self) -> usize {
+        self.subagents.count()
     }
 
     fn render_connection_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -3696,7 +3703,7 @@ impl ChatView {
 
         let activity_height = ui_px(cx, 22.);
         let warden_popover = self.warden.render_anchored(cx);
-        let subagents_popover = self.subagents.render_anchored(cx);
+        let subagents_popover = self.subagents.render_anchored(window, cx);
         let todos_popover = self.todos.render_anchored(cx);
         let activity_line = div()
             .relative()

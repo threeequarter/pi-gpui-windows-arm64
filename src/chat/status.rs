@@ -3,7 +3,14 @@
 //! unfinished. Each opens a popover carrying the lines the bridge publishes,
 //! replacing the widget cards these two widgets used to render.
 
-use gpui::{AnyElement, Context, Corner, MouseButton, StyledText, anchored, deferred, div, px};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, Bounds, Context, Corner, Hsla, MouseButton, MouseDownEvent, Pixels, Point,
+    SharedString, StyledText, TextRun, Window, anchored, canvas, deferred, div, font, phi, point,
+    px,
+};
 use serde_json::Value;
 
 use super::ChatView;
@@ -13,7 +20,15 @@ use crate::settings::{Settings, THEME_LIGHT};
 use crate::ui::prelude::*;
 
 pub(super) const POPOVER_WIDTH: f32 = 360.;
+const POPOVER_MAX_HEIGHT: f32 = 420.;
+const POPOVER_PADDING: f32 = 14.;
+const RUN_GAP: f32 = 10.;
+const LINE_GAP: f32 = 4.;
+const SEPARATOR_HEIGHT: f32 = 1.;
+const MAX_VISIBLE_RUNS: usize = 4;
 const SUBAGENT_PROMPT_PREFIX: &str = "prompt:";
+const SUBAGENT_RESULT_PREFIX: &str = "result:";
+const DONE_KEY_PREFIX: &str = "subagents-done:";
 
 /// The raw `widgetLines` strings, trailing empty lines dropped like the cards do.
 fn string_lines(record: &Value) -> Vec<String> {
@@ -37,21 +52,22 @@ fn popover(
     cx: &mut Context<ChatView>,
     id: &'static str,
     body: AnyElement,
-    close: impl Fn(&mut ChatView) -> bool + 'static,
+    max_h: Pixels,
+    close: impl Fn(&mut ChatView, &MouseDownEvent) -> bool + 'static,
 ) -> AnyElement {
     let colors = cx.theme().colors.clone();
     v_flex()
         .id(id)
         .w(px(POPOVER_WIDTH))
-        .max_h(px(420.))
+        .max_h(max_h)
         .overflow_y_scroll()
-        .p(px(14.))
+        .p(px(POPOVER_PADDING))
         .border_1()
         .border_color(colors.border_variant)
         .bg(colors.editor_background)
         .occlude()
-        .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
-            if close(this) {
+        .on_mouse_down_out(cx.listener(move |this, event, _, cx| {
+            if close(this, event) {
                 cx.notify();
             }
         }))
@@ -59,7 +75,7 @@ fn popover(
         .into_any_element()
 }
 
-fn anchored_popover(popover: AnyElement) -> AnyElement {
+fn anchored_popover(popover: AnyElement, offset: Point<gpui::Pixels>) -> AnyElement {
     div()
         .absolute()
         .top_0()
@@ -68,6 +84,7 @@ fn anchored_popover(popover: AnyElement) -> AnyElement {
             deferred(
                 anchored()
                     .anchor(Corner::BottomRight)
+                    .offset(offset)
                     .snap_to_window_with_margin(px(8.))
                     .child(div().pb(px(6.)).child(popover)),
             )
@@ -76,52 +93,109 @@ fn anchored_popover(popover: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn status_lines(
-    lines: &[StyledLine],
-    prompt: Option<&str>,
-    cx: &mut Context<ChatView>,
-) -> AnyElement {
+fn status_lines(lines: &[StyledLine], cx: &mut Context<ChatView>) -> AnyElement {
     let settings = Settings::get(cx);
     let theme = cx.theme();
     let contrast = (theme.name.as_ref() == THEME_LIGHT).then_some(theme.colors.editor_background);
     v_flex()
-        .gap(px(4.))
+        .gap(px(LINE_GAP))
         .font_family(settings.buffer_font_family.clone())
         .text_size(px(settings.buffer_font_size))
         .children(lines.iter().map(|line| render_line(line, true, contrast)))
-        .when_some(prompt, |this, prompt| {
-            this.child(div().child(StyledText::new(prompt.to_string())))
-        })
         .into_any_element()
 }
 
 struct Run {
     key: String,
+    done: bool,
     lines: Vec<StyledLine>,
     prompt: Option<String>,
+    result: Option<String>,
+}
+
+impl Run {
+    /// The secondary popover text: the task while live, the result once done.
+    fn detail(&self) -> Option<&str> {
+        if self.done {
+            self.result.as_deref()
+        } else {
+            self.prompt.as_deref()
+        }
+    }
+}
+
+/// Height of the first four run blocks plus popover chrome; with more runs
+/// the list scrolls at that height instead of growing.
+fn runs_scroll_height(runs: &[Run], window: &Window, cx: &App) -> Option<Pixels> {
+    if runs.len() <= MAX_VISIBLE_RUNS {
+        return None;
+    }
+    let settings = Settings::get(cx);
+    let font_size = px(settings.buffer_font_size);
+    let line_height = phi().to_pixels(font_size.into(), window.rem_size());
+    let wrap_width = px(POPOVER_WIDTH - 2. * POPOVER_PADDING);
+    let run_font = font(settings.buffer_font_family.clone());
+    let mut height = px(2. * POPOVER_PADDING + 2.);
+    for (index, run) in runs.iter().take(MAX_VISIBLE_RUNS).enumerate() {
+        if index > 0 {
+            height += px(RUN_GAP + SEPARATOR_HEIGHT);
+        }
+        for (line_index, line) in run.lines.iter().enumerate() {
+            if line_index > 0 {
+                height += px(LINE_GAP);
+            }
+            let text_run = TextRun {
+                len: line.text.len(),
+                font: run_font.clone(),
+                color: Hsla::default(),
+                background_color: None,
+                underline: None,
+                strikethrough: None,
+            };
+            let wrapped = window
+                .text_system()
+                .shape_text(line.text.clone(), font_size, &[text_run], Some(wrap_width), None)
+                .ok()?;
+            for wrapped_line in &wrapped {
+                height += wrapped_line.size(line_height).height;
+            }
+        }
+    }
+    Some(height)
 }
 
 #[derive(Default)]
 pub(super) struct Subagents {
     runs: Vec<Run>,
     open: bool,
+    prompt_open: Option<String>,
+    /// Painted bounds of the prompt popup: a click inside it must not close
+    /// the stats popover underneath.
+    prompt_bounds: Rc<Cell<Option<Bounds<gpui::Pixels>>>>,
 }
 
 impl Subagents {
-    /// A `setWidget` under a `subagents:<id>` key; the tagged prompt is plain
-    /// text, unlike the ANSI stats. No lines removes the run.
+    /// A `setWidget` under a `subagents:<id>` (live) or `subagents-done:<id>`
+    /// (finished) key; tagged prompt/result lines are plain text, unlike the
+    /// ANSI stats. No lines removes the run.
     pub fn apply(&mut self, record: &Value) {
         let Some(key) = record["widgetKey"].as_str() else {
             return;
         };
         let mut raw = string_lines(record);
-        let prompt = raw
-            .get(1)
-            .and_then(|line| line.strip_prefix(SUBAGENT_PROMPT_PREFIX))
-            .map(str::to_string);
-        if prompt.is_some() {
-            raw.remove(1);
-        }
+        let mut prompt = None;
+        let mut result = None;
+        raw.retain(|line| {
+            if let Some(text) = line.strip_prefix(SUBAGENT_PROMPT_PREFIX) {
+                prompt = Some(text.to_string());
+                false
+            } else if let Some(text) = line.strip_prefix(SUBAGENT_RESULT_PREFIX) {
+                result = Some(text.to_string());
+                false
+            } else {
+                true
+            }
+        });
         let existing = self.runs.iter().position(|run| run.key == key);
         if raw.is_empty() {
             if let Some(index) = existing {
@@ -130,8 +204,10 @@ impl Subagents {
         } else {
             let run = Run {
                 key: key.to_string(),
+                done: key.starts_with(DONE_KEY_PREFIX),
                 lines: raw.iter().map(|line| ansi::parse(line)).collect(),
                 prompt,
+                result,
             };
             if let Some(index) = existing {
                 self.runs[index] = run;
@@ -141,20 +217,39 @@ impl Subagents {
         }
         if self.runs.is_empty() {
             self.open = false;
+            self.prompt_open = None;
+        } else if self.prompt_open.as_ref().is_some_and(|key| {
+            !self
+                .runs
+                .iter()
+                .any(|run| &run.key == key && run.detail().is_some())
+        }) {
+            self.prompt_open = None;
         }
+    }
+
+    /// Live runs only; finished runs stay listed but do not count or pulse.
+    pub fn count(&self) -> usize {
+        self.runs.iter().filter(|run| !run.done).count()
     }
 
     pub fn toggle(&mut self) {
         self.open = !self.open;
+        self.prompt_open = None;
     }
 
     pub fn close(&mut self) -> bool {
+        self.prompt_open = None;
         std::mem::take(&mut self.open)
     }
 
+    fn close_prompt(&mut self) -> bool {
+        std::mem::take(&mut self.prompt_open).is_some()
+    }
+
     pub fn render_indicator(&self, cx: &mut Context<ChatView>) -> AnyElement {
-        let count = self.runs.len();
-        let interactive = count > 0;
+        let count = self.count();
+        let interactive = !self.runs.is_empty();
         let color = if interactive {
             Color::Default
         } else {
@@ -192,24 +287,102 @@ impl Subagents {
             .into_any_element()
     }
 
-    pub fn render_anchored(&self, cx: &mut Context<ChatView>) -> Option<AnyElement> {
+    pub fn render_anchored(
+        &self,
+        window: &Window,
+        cx: &mut Context<ChatView>,
+    ) -> Option<AnyElement> {
         if !self.open || self.runs.is_empty() {
+            self.prompt_bounds.set(None);
             return None;
         }
         let colors = cx.theme().colors.clone();
-        let mut body = v_flex().gap(px(10.));
+        let mut body = v_flex().gap(px(RUN_GAP));
         for (index, run) in self.runs.iter().enumerate() {
             if index > 0 {
-                body = body.child(div().h(px(1.)).bg(colors.border_variant));
+                body = body.child(div().h(px(SEPARATOR_HEIGHT)).bg(colors.border_variant));
             }
-            body = body.child(status_lines(&run.lines, run.prompt.as_deref(), cx));
+            let key = run.key.clone();
+            let tooltip = if run.done {
+                "Show result"
+            } else {
+                "Show prompt"
+            };
+            body = body.child(
+                div()
+                    .id(SharedString::from(key.clone()))
+                    .when(run.detail().is_some(), |this| {
+                        this.cursor_pointer()
+                            .hover(|style| style.bg(colors.ghost_element_hover))
+                            .tooltip(Tooltip::text(tooltip))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.subagents.prompt_open = Some(key.clone());
+                                cx.notify();
+                            }))
+                    })
+                    .child(status_lines(&run.lines, cx)),
+            );
         }
-        Some(anchored_popover(popover(
-            cx,
-            "subagents-popover",
-            body.into_any_element(),
-            |this| this.subagents.close(),
-        )))
+        let prompt_bounds = self.prompt_bounds.clone();
+        let stats = anchored_popover(
+            popover(
+                cx,
+                "subagents-popover",
+                body.into_any_element(),
+                runs_scroll_height(&self.runs, window, cx).unwrap_or(px(POPOVER_MAX_HEIGHT)),
+                move |this, event| {
+                    if this.subagents.prompt_open.is_some()
+                        && prompt_bounds
+                            .get()
+                            .is_some_and(|bounds| bounds.contains(&event.position))
+                    {
+                        return false;
+                    }
+                    this.subagents.close()
+                },
+            ),
+            point(px(0.), px(0.)),
+        );
+        let prompt = self
+            .prompt_open
+            .as_ref()
+            .and_then(|key| self.runs.iter().find(|run| &run.key == key))
+            .and_then(|run| run.detail())
+            .map(|prompt| {
+                let settings = Settings::get(cx);
+                let text = v_flex()
+                    .font_family(settings.buffer_font_family.clone())
+                    .text_size(px(settings.buffer_font_size))
+                    .child(StyledText::new(prompt.to_string()));
+                let cell = self.prompt_bounds.clone();
+                let tracked = div()
+                    .relative()
+                    .child(popover(
+                        cx,
+                        "subagent-prompt-popover",
+                        text.into_any_element(),
+                        px(POPOVER_MAX_HEIGHT),
+                        |this, _| this.subagents.close_prompt(),
+                    ))
+                    .child(
+                        canvas(move |bounds, _, _| cell.set(Some(bounds)), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    );
+                anchored_popover(
+                    tracked.into_any_element(),
+                    point(px(-(POPOVER_WIDTH + 8.)), px(0.)),
+                )
+            });
+        if prompt.is_none() {
+            self.prompt_bounds.set(None);
+        }
+        Some(
+            div()
+                .child(stats)
+                .when_some(prompt, |this, prompt| this.child(prompt))
+                .into_any_element(),
+        )
     }
 }
 
@@ -297,10 +470,17 @@ impl Todos {
         if !self.open || self.lines.is_empty() {
             return None;
         }
-        let body = status_lines(&self.lines, None, cx);
-        Some(anchored_popover(popover(cx, "todos-popover", body, |this| {
-            this.todos.close()
-        })))
+        let body = status_lines(&self.lines, cx);
+        Some(anchored_popover(
+            popover(
+                cx,
+                "todos-popover",
+                body,
+                px(POPOVER_MAX_HEIGHT),
+                |this, _| this.todos.close(),
+            ),
+            point(px(0.), px(0.)),
+        ))
     }
 }
 
@@ -337,12 +517,54 @@ mod tests {
         let mut subagents = Subagents::default();
         subagents.apply(&json!({ "widgetKey": "subagents:w1", "widgetLines": ["w1 running"] }));
         subagents.apply(&json!({ "widgetKey": "subagents:w2", "widgetLines": ["w2 running"] }));
-        assert_eq!(subagents.runs.len(), 2);
-        subagents.apply(&json!({ "widgetKey": "subagents:w1", "widgetLines": ["w1 done"] }));
-        assert_eq!(subagents.runs.len(), 2);
+        assert_eq!(subagents.count(), 2);
         subagents.apply(&json!({ "widgetKey": "subagents:w1", "widgetLines": [] }));
+        subagents.apply(&json!({
+            "widgetKey": "subagents-done:w1",
+            "widgetLines": ["w1 done", "result:all good"]
+        }));
+        assert_eq!(subagents.count(), 1);
+        assert_eq!(subagents.runs.len(), 2);
+        assert_eq!(subagents.runs[1].key, "subagents-done:w1");
+        assert!(subagents.runs[1].done);
+        assert_eq!(subagents.runs[1].result.as_deref(), Some("all good"));
+        subagents.apply(&json!({ "widgetKey": "subagents-done:w1", "widgetLines": [] }));
         assert_eq!(subagents.runs.len(), 1);
         assert_eq!(subagents.runs[0].key, "subagents:w2");
+    }
+
+    #[test]
+    fn done_runs_keep_history_and_result_popup() {
+        let mut subagents = Subagents::default();
+        subagents.apply(&json!({
+            "widgetKey": "subagents-done:w1",
+            "widgetLines": ["w1 done", "result:verdict"]
+        }));
+        assert_eq!(subagents.count(), 0);
+        assert_eq!(subagents.runs.len(), 1);
+        subagents.toggle();
+        subagents.prompt_open = Some("subagents-done:w1".to_string());
+        assert_eq!(subagents.runs[0].detail(), Some("verdict"));
+        subagents.apply(&json!({ "widgetKey": "subagents-done:w1", "widgetLines": ["w1 done"] }));
+        assert!(subagents.prompt_open.is_none());
+        assert!(subagents.open);
+    }
+
+    #[test]
+    fn prompt_popup_follows_its_run() {
+        let mut subagents = Subagents::default();
+        subagents.apply(&json!({
+            "widgetKey": "subagents:w1",
+            "widgetLines": ["w1 running", "prompt:do it"]
+        }));
+        subagents.toggle();
+        subagents.prompt_open = Some("subagents:w1".to_string());
+        subagents.apply(&json!({ "widgetKey": "subagents:w1", "widgetLines": ["w1 running"] }));
+        assert!(subagents.prompt_open.is_none());
+        subagents.prompt_open = Some("subagents:w1".to_string());
+        subagents.apply(&json!({ "widgetKey": "subagents:w1", "widgetLines": [] }));
+        assert!(subagents.prompt_open.is_none());
+        assert!(!subagents.open);
     }
 
     #[test]

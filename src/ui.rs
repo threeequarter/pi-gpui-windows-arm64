@@ -19,6 +19,7 @@ pub mod user_theme;
 pub mod zoom;
 
 pub use animation::AnimationTicker;
+pub use animation::phase;
 pub use button::{Button, ButtonSize, ButtonStyle, IconButton, TintColor};
 pub use checkbox::{Checkbox, ToggleState};
 pub use icon::{Assets, Icon, IconName, IconSize, Spinner};

@@ -145,12 +145,12 @@ impl Theme {
     pub fn ayu(dark: bool) -> Self {
         let name = if dark { "Ayu Dark" } else { "Ayu Light" };
         let shade = rgba(if dark { 0 } else { 0x0000000f });
-        let palette_color =
-            |dark_value, light_value| rgba(if dark { dark_value } else { light_value }).blend(shade);
-        let color = |dark_value, light_value| palette_color(dark_value, light_value).into();
-        let text_color = |dark_value, light_value| {
-            palette_color(dark_value, light_value).blend(shade).into()
+        let palette_color = |dark_value, light_value| {
+            rgba(if dark { dark_value } else { light_value }).blend(shade)
         };
+        let color = |dark_value, light_value| palette_color(dark_value, light_value).into();
+        let text_color =
+            |dark_value, light_value| palette_color(dark_value, light_value).blend(shade).into();
         let editor_background = color(0x0d1016ff, 0xfcfcfcff);
         Self {
             name: SharedString::new_static(name),

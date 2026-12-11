@@ -176,13 +176,17 @@ function hostComponentWidgets(ui: any) {
 				forward(WARDEN_STATUS_KEY, undefined, options);
 				return;
 			}
-			const publish = (lines: string[]) => forward(WARDEN_STATUS_KEY, [wardenLevel(lines), ...lines], options);
+			const publish = (lines: string[]) =>
+				forward(WARDEN_STATUS_KEY, [wardenLevel(lines), ...lines.flatMap((line) => {
+					const body = wardenBody(line);
+					return body === undefined ? [] : [body];
+				})], options);
 			if (typeof content !== "function") {
 				publish(content as string[]);
 				return;
 			}
 			try {
-				hosts.set(WARDEN_STATUS_KEY, hostWidget(content, theme, publish));
+				hosts.set(WARDEN_STATUS_KEY, hostWidget(content, theme, publish, WARDEN_COLUMNS));
 			} catch (error) {
 				console.error(`pi-gpui: warden status failed to start: ${error}`);
 				forward(WARDEN_STATUS_KEY, undefined, options);
@@ -204,7 +208,7 @@ function hostComponentWidgets(ui: any) {
 	};
 }
 
-function hostWidget(factory: (tui: unknown, theme: unknown) => any, theme: unknown, publish: (lines: string[]) => void) {
+function hostWidget(factory: (tui: unknown, theme: unknown) => any, theme: unknown, publish: (lines: string[]) => void, columns = WIDGET_COLUMNS) {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	let disposed = false;
 	let published = "";
@@ -213,7 +217,7 @@ function hostWidget(factory: (tui: unknown, theme: unknown) => any, theme: unkno
 		if (disposed) return;
 		let lines: string[] = [];
 		try {
-			lines = component.render(WIDGET_COLUMNS);
+			lines = component.render(columns);
 		} catch (error) {
 			console.error(`pi-gpui: widget render failed: ${error}`);
 		}
@@ -225,7 +229,7 @@ function hostWidget(factory: (tui: unknown, theme: unknown) => any, theme: unkno
 	const requestRender = () => {
 		if (!disposed && !timer) timer = setTimeout(render, WIDGET_RENDER_DELAY_MS);
 	};
-	const tui = { requestRender, terminal: { columns: WIDGET_COLUMNS, rows: WIDGET_ROWS } };
+	const tui = { requestRender, terminal: { columns, rows: WIDGET_ROWS } };
 	const component = factory(tui, theme);
 	requestRender();
 	return {
@@ -306,6 +310,48 @@ function wardenLevel(lines: string[]): string {
 		}
 	}
 	return worst;
+}
+/** The popover strips the rail and wraps bodies itself; continuation lines would break the strip. */
+const WARDEN_COLUMNS = 1000;
+/** Guard names occupying the muted rail cell after the verdict chip. */
+const WARDEN_GUARDS = new Set(["action", "stuck", "done", "cause", "prose", "security", "context", "runaway", "rules", "subagent", "notice"]);
+
+/** The message without the verdict chip and guard rail; undefined when the line carries no message (folded quiet verdicts). */
+function wardenBody(line: string): string | undefined {
+	const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
+	let i = 0;
+	const spaces = () => {
+		while (plain[i] === " ") i++;
+	};
+	const token = () => /^[^\s]+/.exec(plain.slice(i))?.[0] ?? "";
+	spaces();
+	const upper = plain.slice(i).toUpperCase();
+	for (const [chip] of WARDEN_CHIPS) {
+		const word = chip.toUpperCase();
+		if (upper.startsWith(word) && (upper.length === word.length || upper[word.length] === " ")) {
+			i += word.length;
+			spaces();
+			break;
+		}
+	}
+	const guard = token();
+	if (!WARDEN_GUARDS.has(guard)) return line; // unknown shape: keep as rendered
+	i += guard.length;
+	spaces();
+	if (token() === "·" || i >= plain.length) return undefined; // rail only, no message
+	// Map the plain-text offset back past the SGR escapes.
+	let raw = 0;
+	let seen = 0;
+	while (raw < line.length && seen < i) {
+		if (line[raw] === "\x1b") {
+			const escape = /^\x1b\[[0-9;]*m/.exec(line.slice(raw));
+			raw += escape ? escape[0].length : 1;
+		} else {
+			raw++;
+			seen++;
+		}
+	}
+	return line.slice(raw);
 }
 const TODO_STATE_ENTRY = "rpiv-todo-state";
 const TODO_STATUSES = new Set(["pending", "in_progress", "completed", "deleted"]);
